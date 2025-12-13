@@ -2,7 +2,7 @@
 
 A feature-rich Discord music bot with automatic updates, comprehensive logging, and easy deployment.
 
-**Current Version: 1.4.6**
+**Current Version: 1.5.0**
 
 ## Overview
 
@@ -13,6 +13,7 @@ Meep is a Discord bot written in Python that streams audio from YouTube with adv
 ### 🎵 Music Playback
 - Play audio from YouTube search queries
 - Advanced queue management per Discord server
+- Embedded YouTube thumbnail art on now playing/looping
 - Skip, pause, resume, and stop controls
 - Volume control (0-100%)
 - Loop functionality for individual tracks
@@ -148,6 +149,8 @@ sudo journalctl -u meep-bot -f  # View logs
 Create a `.env` file with:
 ```bash
 DISCORD_TOKEN=your_discord_bot_token_here
+# Optional: override ffmpeg path if not on PATH or installed elsewhere
+# FFMPEG_EXECUTABLE=/custom/path/to/ffmpeg
 ```
 
 ### GitHub Integration

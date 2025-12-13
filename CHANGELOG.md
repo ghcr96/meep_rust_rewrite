@@ -1,5 +1,20 @@
 # Meep Discord Music Bot Changelog
 
+## [1.5.0] - 2024-08-31
+
+### Added
+- **Now Playing Artwork**: Displays YouTube thumbnail art in chat when a track starts or loops.
+
+### Fixed
+- **Queue Progression**: Properly advances to the next queued track without replaying the current song.
+- **Update Messaging**: Removed references to the non-existent `.update` command; guidance now points to pull/restart flow.
+- **Changelog Command**: Points to the actual repository changelog URL.
+
+### Technical Improvements
+- **Guild State Refactor**: Introduced typed `Track` and `GuildState` structures for cleaner queue/loop/state management.
+- **Voice Handling**: Centralized voice connection and playback helpers to reduce duplication.
+- **FFmpeg Config**: FFmpeg path now configurable via `FFMPEG_EXECUTABLE` env var with PATH fallback for portability.
+
 ## [1.4.6] - 2024-07-30
 
 ### Fixed
