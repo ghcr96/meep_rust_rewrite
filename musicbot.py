@@ -4,6 +4,9 @@ import os
 import asyncio
 import logging
 import re
+from dataclasses import dataclass, field
+from typing import Optional
+
 import aiohttp
 import discord
 from discord.ext import commands, tasks
@@ -25,7 +28,7 @@ logger = logging.getLogger(__name__)
 # ─── Configuration ────────────────────────────────────────────────────────────────
 load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
-CURRENT_VERSION = "1.4.6"
+CURRENT_VERSION = "1.5.0"
 GITHUB_CHANGELOG_URL = "https://raw.githubusercontent.com/ghcr96/musicbot/main/CHANGELOG.md"
 
 if not TOKEN:
@@ -45,8 +48,8 @@ FFMPEG_OPTIONS = {
     "options": "-vn",
 }
 
-# Explicit FFmpeg executable path
-FFMPEG_EXECUTABLE = "/usr/bin/ffmpeg"
+# Explicit FFmpeg executable path (fall back to PATH if not provided)
+FFMPEG_EXECUTABLE = os.getenv("FFMPEG_EXECUTABLE", "ffmpeg")
 
 # Enable required intents for voice functionality
 intents = discord.Intents.default()
@@ -57,16 +60,72 @@ intents.guilds = True
 ytdl = YoutubeDL(YTDL_OPTIONS)
 
 
+@dataclass
+class Track:
+    url: str
+    title: str
+    thumbnail: Optional[str] = None
+
+
+@dataclass
+class GuildState:
+    queue: list[Track] = field(default_factory=list)
+    loop: bool = False
+    current: Optional[Track] = None
+
+
 # ─── Music Cog ──────────────────────────────────────────────────────────────────
 class Music(commands.Cog):
     """Music playback commands."""
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        self.queues: dict[int, list[dict[str, str]]] = {}
-        self.loop_flags: dict[int, bool] = {}
+        self.guild_state: dict[int, GuildState] = {}
         self.update_check_channels: set[int] = set()  # Channels to notify about updates
         self.version_check_task.start()  # Start version checking task
+
+    def _get_state(self, guild_id: int) -> GuildState:
+        return self.guild_state.setdefault(guild_id, GuildState())
+
+    @staticmethod
+    def _extract_thumbnail(info: dict) -> Optional[str]:
+        """Pick the highest-resolution thumbnail available from yt_dlp info."""
+        if thumb := info.get("thumbnail"):
+            return thumb
+        thumbs = info.get("thumbnails") or []
+        if not thumbs:
+            return None
+        # Prefer highest resolution thumbnail
+        best = max(thumbs, key=lambda t: t.get("height", 0) * t.get("width", 0))
+        return best.get("url")
+
+    async def _ensure_voice(self, ctx) -> Optional[discord.VoiceClient]:
+        """Ensure the bot is connected to the caller's voice channel."""
+        if not ctx.author.voice:
+            await ctx.send("❌ You must join a voice channel first.")
+            return None
+
+        channel = ctx.author.voice.channel
+        try:
+            if ctx.voice_client:
+                vc = ctx.voice_client
+                if vc.channel != channel:
+                    await vc.move_to(channel)
+            else:
+                logger.info(f"Connecting to voice channel: {channel.name}")
+                vc = await channel.connect(timeout=10.0, reconnect=True)
+                logger.info(f"Successfully connected to voice channel: {channel.name}")
+            return vc
+        except asyncio.TimeoutError:
+            logger.error("Voice connection timed out")
+            await ctx.send("❌ Connection to voice channel timed out. Please try again.")
+        except discord.ClientException as e:
+            logger.error(f"Discord client error during voice connection: {e}")
+            await ctx.send(f"❌ Failed to connect to voice channel: {e}")
+        except Exception as e:
+            logger.error(f"Unexpected error during voice connection: {e}")
+            await ctx.send(f"❌ Voice connection failed: {e}")
+        return None
 
     async def update_status(self, activity_type, name):
         """Update bot status dynamically."""
@@ -108,32 +167,11 @@ class Music(commands.Cog):
     @commands.command(help="Search YouTube and play the top result")
     async def play(self, ctx, *, query: str):
         guild_id = ctx.guild.id
-        if guild_id not in self.queues:
-            self.queues[guild_id] = []
+        state = self._get_state(guild_id)
 
-        if not ctx.author.voice:
-            return await ctx.send("❌ You must join a voice channel first.")
-
-        # Connect or move
-        channel = ctx.author.voice.channel
-        try:
-            if ctx.voice_client:
-                vc = ctx.voice_client
-                if vc.channel != channel:
-                    await vc.move_to(channel)
-            else:
-                logger.info(f"Connecting to voice channel: {channel.name}")
-                vc = await channel.connect(timeout=10.0, reconnect=True)
-                logger.info(f"Successfully connected to voice channel: {channel.name}")
-        except asyncio.TimeoutError:
-            logger.error("Voice connection timed out")
-            return await ctx.send("❌ Connection to voice channel timed out. Please try again.")
-        except discord.ClientException as e:
-            logger.error(f"Discord client error during voice connection: {e}")
-            return await ctx.send(f"❌ Failed to connect to voice channel: {e}")
-        except Exception as e:
-            logger.error(f"Unexpected error during voice connection: {e}")
-            return await ctx.send(f"❌ Voice connection failed: {e}")
+        vc = await self._ensure_voice(ctx)
+        if not vc:
+            return
 
         # Fetch info
         try:
@@ -153,89 +191,70 @@ class Music(commands.Cog):
         best = max(formats, key=lambda f: f.get("abr") or 0)
         url, title = best["url"], info.get("title", "Unknown")
 
-        # Enqueue or play  
-        self.queues[guild_id].append({"url": url, "title": title})
-        
-        # Create audio source with error handling
+        track = Track(
+            url=url,
+            title=title,
+            thumbnail=self._extract_thumbnail(info)
+        )
+
+        # Enqueue track; if nothing is playing, start immediately
+        state.queue.append(track)
+
+        if vc.is_playing() or vc.is_paused():
+            return await ctx.send(f"Queued **{title}**")
+
+        next_track = state.queue.pop(0)
+        await self._start_playback(ctx, state, guild_id, vc, next_track)
+
+    async def _start_playback(self, ctx, state: GuildState, guild_id: int, vc, track: Track, looped: bool = False):
+        """Start playback for a given track and wire up completion handler."""
+        state.current = track
         try:
-            logger.info(f"Creating audio source for: {title}")
-            logger.debug(f"Stream URL: {url}")
-            source = PCMVolumeTransformer(discord.FFmpegPCMAudio(url, executable=FFMPEG_EXECUTABLE, **FFMPEG_OPTIONS))
+            logger.info(f"Creating audio source for: {track.title}")
+            source = PCMVolumeTransformer(
+                discord.FFmpegPCMAudio(track.url, executable=FFMPEG_EXECUTABLE, **FFMPEG_OPTIONS)
+            )
         except Exception as e:
             logger.error(f"Failed to create audio source: {e}")
             return await ctx.send(f"❌ Failed to create audio source: {e}")
 
         def _after(err):
-            if err:
-                logger.error(f"Audio playback error: {err}")
-                asyncio.run_coroutine_threadsafe(
-                    ctx.channel.send(f"❌ Audio playback error: {err}"),
-                    self.bot.loop
-                )
-                return
-                
-            queue = self.queues[guild_id]
-            if self.loop_flags.get(guild_id, False) and queue:
-                # replay same track
-                item = queue[0]
-                # Update status for looped song
-                asyncio.run_coroutine_threadsafe(
-                    self.update_status(discord.ActivityType.playing, f"🔁 {item['title']}"),
-                    self.bot.loop
-                )
-                # Send now playing message for looped song
-                asyncio.run_coroutine_threadsafe(
-                    ctx.channel.send(f"🔁 Looping: **{item['title']}**"),
-                    self.bot.loop
-                )
-            elif queue:
-                # dequeue next
-                item = queue.pop(0)
-                # Update status for next song
-                asyncio.run_coroutine_threadsafe(
-                    self.update_status(discord.ActivityType.playing, f"{item['title']}"),
-                    self.bot.loop
-                )
-                # Send now playing message for next song
-                asyncio.run_coroutine_threadsafe(
-                    ctx.channel.send(f"Now playing: **{item['title']}**"),
-                    self.bot.loop
-                )
-            else:
-                # Reset status when queue is empty
-                asyncio.run_coroutine_threadsafe(
-                    self.update_status(discord.ActivityType.playing, ".help for commands"),
-                    self.bot.loop
-                )
-                # Disconnect when queue is empty
-                asyncio.run_coroutine_threadsafe(
-                    vc.disconnect(),
-                    self.bot.loop
-                )
-                return
-            try:
-                new_src = PCMVolumeTransformer(discord.FFmpegPCMAudio(item["url"], executable=FFMPEG_EXECUTABLE, **FFMPEG_OPTIONS))
-                vc.play(new_src, after=lambda e: _after(e))
-                logger.info(f"Started playing next song: {item['title']}")
-            except Exception as e:
-                logger.error(f"Failed to create audio source for next song: {e}")
-                asyncio.run_coroutine_threadsafe(
-                    ctx.channel.send(f"❌ Failed to play next song: {e}"),
-                    self.bot.loop
-                )
+            asyncio.run_coroutine_threadsafe(
+                self._handle_after(ctx, state, guild_id, vc, err),
+                self.bot.loop
+            )
 
-        if vc.is_playing():
-            await ctx.send(f"Queued **{title}**")
+        vc.play(source, after=_after)
+        status_title = f"🔁 {track.title}" if looped else track.title
+        await self.update_status(discord.ActivityType.playing, status_title)
+        message_prefix = "🔁 Looping" if looped else "Now playing"
+        if track.thumbnail:
+            embed = discord.Embed(description=f"{message_prefix} **{track.title}**")
+            embed.set_image(url=track.thumbnail)
+            await ctx.send(embed=embed)
         else:
-            try:
-                vc.play(source, after=lambda e: _after(e))
-                # Update status for first song
-                await self.update_status(discord.ActivityType.playing, f"{title}")
-                await ctx.send(f"Now playing **{title}**")
-                logger.info(f"Started playing: {title}")
-            except Exception as e:
-                logger.error(f"Failed to start playback: {e}")
-                await ctx.send(f"❌ Failed to start playback: {e}")
+            await ctx.send(f"{message_prefix} **{track.title}**")
+        logger.info(f"Started playing: {track.title}")
+
+    async def _handle_after(self, ctx, state: GuildState, guild_id, vc, err):
+        """Handle end-of-track behavior, including looping and queue advancement."""
+        if err:
+            logger.error(f"Audio playback error: {err}")
+            await ctx.channel.send(f"❌ Audio playback error: {err}")
+            # attempt to move on if possible
+        queue = state.queue
+
+        if state.loop and state.current:
+            return await self._start_playback(ctx, state, guild_id, vc, state.current, looped=True)
+
+        if queue:
+            next_track = queue.pop(0)
+            return await self._start_playback(ctx, state, guild_id, vc, next_track)
+
+        # Nothing left to play
+        state.current = None
+        await self.update_status(discord.ActivityType.playing, ".help for commands")
+        await vc.disconnect()
 
     @commands.command(help="Skip the current track")
     async def skip(self, ctx):
@@ -243,10 +262,10 @@ class Music(commands.Cog):
         if not vc or not vc.is_playing():
             return await ctx.send("❌ Nothing playing.")
         
-        # Remove the current song from queue when skipping
+        # Disable loop so skip doesn't immediately re-loop the same track
         guild_id = ctx.guild.id
-        if guild_id in self.queues and self.queues[guild_id]:
-            self.queues[guild_id].pop(0)
+        state = self._get_state(guild_id)
+        state.loop = False
         
         vc.stop()
         await ctx.send("⏭ Skipped.")
@@ -255,6 +274,10 @@ class Music(commands.Cog):
     async def stop(self, ctx):
         vc = ctx.voice_client
         if vc:
+            state = self._get_state(ctx.guild.id)
+            state.queue.clear()
+            state.current = None
+            state.loop = False
             await vc.disconnect()
             # Reset status to default
             await self.update_status(discord.ActivityType.playing, "Meep ready! .help for commands")
@@ -279,9 +302,8 @@ class Music(commands.Cog):
         if vc and vc.is_paused():
             vc.resume()
             # Get current song title for status
-            current_title = "Unknown"
-            if ctx.guild.id in self.queues and self.queues[ctx.guild.id]:
-                current_title = self.queues[ctx.guild.id][0]['title']
+            current = self._get_state(ctx.guild.id).current
+            current_title = current.title if current else "Unknown"
             await self.update_status(discord.ActivityType.playing, f"{current_title}")
             await ctx.send("▶️ Resumed.")
         else:
@@ -300,33 +322,33 @@ class Music(commands.Cog):
 
     @commands.command(help="Show queue")
     async def queue(self, ctx):
-        q = self.queues.get(ctx.guild.id, [])
+        q = self._get_state(ctx.guild.id).queue
         if not q:
             return await ctx.send("❌ Queue is empty.")
-        lines = [f"{i+1}. {item['title']}" for i, item in enumerate(q)]
+        lines = [f"{i+1}. {item.title}" for i, item in enumerate(q)]
         await ctx.send("📜 Queue:\n" + "\n".join(lines))
 
     @commands.command(help="Clear the queue")
     async def clear(self, ctx):
-        self.queues[ctx.guild.id] = []
+        self._get_state(ctx.guild.id).queue.clear()
         await ctx.send("🧹 Queue cleared.")
 
     @commands.command(help="Enable loop")
     async def loop(self, ctx):
-        self.loop_flags[ctx.guild.id] = True
+        self._get_state(ctx.guild.id).loop = True
         await ctx.send("🔁 Loop enabled.")
 
     @commands.command(help="Disable loop")
     async def unloop(self, ctx):
-        self.loop_flags[ctx.guild.id] = False
+        self._get_state(ctx.guild.id).loop = False
         await ctx.send("🔁 Loop disabled.")
 
     @commands.command(help="Show current track")
     async def nowplaying(self, ctx):
         vc = ctx.voice_client
-        q = self.queues.get(ctx.guild.id, [])
-        if vc and vc.is_playing() and q:
-            await ctx.send(f"Now playing: **{q[0]['title']}**")
+        current = self._get_state(ctx.guild.id).current
+        if vc and vc.is_playing() and current:
+            await ctx.send(f"Now playing: **{current.title}**")
         else:
             await ctx.send("❌ Nothing playing.")
     
@@ -345,23 +367,20 @@ class Music(commands.Cog):
         logger.info("Checking GitHub for version updates...")
         try:
             async with aiohttp.ClientSession() as session:
-                async with session.get(GITHUB_CHANGELOG_URL) as response:
-                    logger.info(f"GitHub version check response: HTTP {response.status}")
-                    if response.status == 200:
-                        changelog_content = await response.text()
-                        latest_version = self.parse_latest_version(changelog_content)
-                        
-                        if latest_version:
-                            logger.info(f"Parsed latest version from GitHub: {latest_version} (current: {CURRENT_VERSION})")
-                            if self.is_newer_version(latest_version, CURRENT_VERSION):
-                                logger.info(f"New version {latest_version} available - sending notifications")
-                                await self.notify_update_available(latest_version)
-                            else:
-                                logger.info("Meep is up to date")
-                        else:
-                            logger.warning("Could not parse version from GitHub changelog")
+                latest_version, status = await self._fetch_latest_version(session)
+                if status != 200:
+                    logger.warning(f"Could not check for updates: HTTP {status}")
+                    return
+
+                if latest_version:
+                    logger.info(f"Parsed latest version from GitHub: {latest_version} (current: {CURRENT_VERSION})")
+                    if self.is_newer_version(latest_version, CURRENT_VERSION):
+                        logger.info(f"New version {latest_version} available - sending notifications")
+                        await self.notify_update_available(latest_version)
                     else:
-                        logger.warning(f"Could not check for updates: HTTP {response.status}")
+                        logger.info("Meep is up to date")
+                else:
+                    logger.warning("Could not parse version from GitHub changelog")
         except Exception as e:
             logger.error(f"Error checking for updates: {e}")
     
@@ -384,6 +403,16 @@ class Music(commands.Cog):
         
         return latest_parts > current_parts
     
+    async def _fetch_latest_version(self, session: aiohttp.ClientSession) -> tuple[Optional[str], int]:
+        """Fetch latest version string and status code from changelog source."""
+        async with session.get(GITHUB_CHANGELOG_URL) as response:
+            status = response.status
+            logger.info(f"GitHub version check response: HTTP {status}")
+            if status == 200:
+                changelog_content = await response.text()
+                return self.parse_latest_version(changelog_content), status
+            return None, status
+    
     async def notify_update_available(self, latest_version: str):
         """Notify registered channels about available update (only when out of date)"""
         if not self.update_check_channels:
@@ -394,7 +423,7 @@ class Music(commands.Cog):
         update_message = f"🔄 **Meep Update Available!**\\n\\n" \
                         f"Current version: **{CURRENT_VERSION}**\\n" \
                         f"Latest version: **{latest_version}**\\n\\n" \
-                        f"Use `.update` to update Meep to the latest version."
+                        f"Please update your deployment (pull latest code and restart) to get the new version."
         
         for channel_id in self.update_check_channels.copy():
             try:
@@ -431,27 +460,23 @@ class Music(commands.Cog):
         
         try:
             async with aiohttp.ClientSession() as session:
-                async with session.get(GITHUB_CHANGELOG_URL) as response:
-                    logger.info(f"Manual GitHub version check response: HTTP {response.status}")
-                    if response.status == 200:
-                        changelog_content = await response.text()
-                        latest_version = self.parse_latest_version(changelog_content)
-                        
-                        if latest_version:
-                            logger.info(f"Manual check - parsed version: {latest_version} (current: {CURRENT_VERSION})")
-                            if self.is_newer_version(latest_version, CURRENT_VERSION):
-                                await ctx.send(f"🔄 **Update Available!**\\n\\n" \
-                                             f"Current: **{CURRENT_VERSION}**\\n" \
-                                             f"Latest: **{latest_version}**\\n\\n" \
-                                             f"Use `.update` to update Meep.")
-                            else:
-                                await ctx.send(f"✅ **Meep is up to date!**\\n\\n" \
-                                             f"Current version: **{CURRENT_VERSION}**")
-                        else:
-                            logger.warning("Manual check - could not parse version from changelog")
-                            await ctx.send("❌ Could not parse version from changelog.")
+                latest_version, status = await self._fetch_latest_version(session)
+                if status != 200:
+                    return await ctx.send(f"❌ Could not check for updates: HTTP {status}")
+
+                if latest_version:
+                    logger.info(f"Manual check - parsed version: {latest_version} (current: {CURRENT_VERSION})")
+                    if self.is_newer_version(latest_version, CURRENT_VERSION):
+                        await ctx.send(f"🔄 **Update Available!**\\n\\n" \
+                                     f"Current: **{CURRENT_VERSION}**\\n" \
+                                     f"Latest: **{latest_version}**\\n\\n" \
+                                     f"Update your bot (e.g., `git pull` + restart) to get the latest changes.")
                     else:
-                        await ctx.send(f"❌ Could not check for updates: HTTP {response.status}")
+                        await ctx.send(f"✅ **Meep is up to date!**\\n\\n" \
+                                     f"Current version: **{CURRENT_VERSION}**")
+                else:
+                    logger.warning("Manual check - could not parse version from changelog")
+                    await ctx.send("❌ Could not parse version from changelog.")
         except Exception as e:
             logger.error(f"Error in manual update check: {e}")
             await ctx.send("❌ Error checking for updates. Please try again later.")
@@ -500,7 +525,7 @@ class General(commands.Cog):
     @commands.command(help="Show bot changelog")
     async def changelog(self, ctx):
         # GitHub raw URL for the CHANGELOG.md file
-        github_url = "https://raw.githubusercontent.com/YOUR_USERNAME/YOUR_REPO/main/CHANGELOG.md"
+        github_url = GITHUB_CHANGELOG_URL
         
         try:
             async with aiohttp.ClientSession() as session:
@@ -544,7 +569,7 @@ class General(commands.Cog):
     async def version(self, ctx):
         version_text = """**Meep Version**
 
-**Version 1.4.6 (Current)**"""
+**Version 1.5.0 (Current)**"""
         
         await ctx.send(version_text)
 
