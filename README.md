@@ -1,12 +1,12 @@
 # Meep 🎵
 
-A feature-rich Discord music bot with automatic updates, comprehensive logging, and easy deployment.
+A friendly, full-featured Discord music bot with auto-updates, solid logging, and a smooth deployment story.
 
-**Current Version: 1.5.0**
+**Current Version: 1.5.1**
 
 ## Overview
 
-Meep is a Discord bot written in Python that streams audio from YouTube with advanced queue management, update notifications, and robust error handling. Designed for easy deployment on Proxmox containers with Git integration.
+Meep is a Python Discord bot that streams audio from YouTube, manages queues per server, and keeps itself updated. It's built to be easy to run on Proxmox or any Debian/Ubuntu box with Git.
 
 ## ✨ Features
 
@@ -34,7 +34,7 @@ Meep is a Discord bot written in Python that streams audio from YouTube with adv
 - Git integration for version control
 - Systemd service support for production deployment
 
-### 🎯 Commands
+## 🎯 Commands
 
 **Playback:**
 - `.play <query>` - Search YouTube and play the top result
@@ -156,7 +156,7 @@ DISCORD_TOKEN=your_discord_bot_token_here
 ### GitHub Integration
 Update the GitHub URL in `musicbot.py`:
 ```python
-GITHUB_CHANGELOG_URL = \"https://raw.githubusercontent.com/ghcr96/musicbot/main/CHANGELOG.md\"
+GITHUB_CHANGELOG_URL = "https://raw.githubusercontent.com/ghcr96/musicbot/main/CHANGELOG.md"
 ```
 
 ## 📁 Project Structure
@@ -180,7 +180,7 @@ meep-bot/
 
 ## 🔄 Auto-Update System
 
-Meep includes a sophisticated auto-update system:
+Meep includes a smart auto-update system:
 
 1. **Automatic Checks**: Every 6 hours, checks GitHub for new versions
 2. **Smart Notifications**: Only notifies when actually out of date
@@ -208,11 +208,11 @@ Meep includes a sophisticated auto-update system:
 
 **Bot not connecting:**
 - Check your Discord token in `.env`
-- Verify bot has proper permissions in your Discord server
+- Verify the bot has the proper permissions in your Discord server
 
 **Audio not working:**
 - Ensure FFmpeg is installed: `ffmpeg -version`
-- Check Opus libraries: `python -c \"import discord; print(discord.opus.is_loaded())\"`
+- Check Opus libraries: `python -c "import discord; print(discord.opus.is_loaded())"`
 
 **Update notifications not working:**
 - Update GitHub URLs in the code
@@ -258,7 +258,3 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 - **Issues**: Report bugs via GitHub Issues
 - **Documentation**: Check this README and inline code comments
 - **Logs**: Use logging features for troubleshooting
-
----
-
-**Made with ❤️ for Discord music lovers**
