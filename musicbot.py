@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 # ─── Configuration ────────────────────────────────────────────────────────────────
 load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
-CURRENT_VERSION = "1.5.0"
+CURRENT_VERSION = "1.5.1"
 GITHUB_CHANGELOG_URL = "https://raw.githubusercontent.com/ghcr96/musicbot/main/CHANGELOG.md"
 
 if not TOKEN:
@@ -256,19 +256,29 @@ class Music(commands.Cog):
         await self.update_status(discord.ActivityType.playing, ".help for commands")
         await vc.disconnect()
 
-    @commands.command(help="Skip the current track")
+    @commands.command(help="Skips the track")
     async def skip(self, ctx):
         vc = ctx.voice_client
         if not vc or not vc.is_playing():
-            return await ctx.send("❌ Nothing playing.")
-        
-        # Disable loop so skip doesn't immediately re-loop the same track
+            return await ctx.send("Nothing playing!")
+
         guild_id = ctx.guild.id
         state = self._get_state(guild_id)
         state.loop = False
-        
+
+        no_next_track = not state.queue
+        if no_next_track:
+            state.queue.clear()
+            state.current = None
+            state.loop = False
+            await vc.disconnect()
+            # Reset status to default
+            await self.update_status(discord.ActivityType.playing, "Meep ready! .help for commands")
+            return await ctx.send("⏹ Stopped and disconnected.")
+
         vc.stop()
-        await ctx.send("⏭ Skipped.")
+        await ctx.send("Skipped track!")
+        
 
     @commands.command(help="Stop and leave")
     async def stop(self, ctx):
@@ -569,7 +579,7 @@ class General(commands.Cog):
     async def version(self, ctx):
         version_text = """**Meep Version**
 
-**Version 1.5.0 (Current)**"""
+**Version 1.5.1 (Current)**"""
         
         await ctx.send(version_text)
 
