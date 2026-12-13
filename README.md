@@ -210,9 +210,7 @@ meep/
 ├── install.sh            # Distro-agnostic Linux one-shot installer
 ├── CHANGELOG.md          # Release history
 ├── README.md             # This file
-├── LICENSE               # GNU GPL v3.0 license
-├── musicbot.py           # Legacy Python implementation (reference)
-└── requirements.txt      # Legacy Python dependencies (reference)
+└── LICENSE               # GNU GPL v3.0 license
 ```
 
 When installed with `install.sh`, the target directory also contains:
