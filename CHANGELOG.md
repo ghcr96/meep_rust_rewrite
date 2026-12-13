@@ -1,5 +1,22 @@
 # Meep Discord Music Bot Changelog
 
+## [2.0.0] - 2026-12-12
+
+### Changed
+- **Rust Rewrite**: Ported Meep from Python (`discord.py`) to a compiled Rust binary built on `serenity` 0.12, `songbird` 0.6.1, `tokio`, `symphonia` (PCM), and `reqwest` (`rustls`), preserving full `.`-prefix command parity.
+- **Distro-Agnostic One-Shot Installer**: Rewrote `install.sh` to work across `apt-get`, `dnf`/`yum`, `pacman`, `zypper`, `apk`, `xbps-install`, and `PATH`-checked Linux environments, installing Rust (`>= 1.85.0`) via `rustup`, standalone/compatible `yt-dlp` into `bin/yt-dlp`, and building `bin/meep`.
+- **Documentation & Licensing**: Updated `README.md` for the Rust architecture and installer, and corrected the documented license to GNU GPL v3.0 to match `LICENSE`.
+
+### Added
+- **Multi-Init Service Support**: `install.sh` automatically configures live `systemd` or `OpenRC` services (with a standalone PID-file fallback) and generates `start.sh`, `stop.sh`, `status.sh`, `logs.sh`, and build-before-stop `update.sh`.
+- **Optional Dedicated Service User**: Added `--dedicated-user` and `--service-user <name>` flags to `install.sh` for non-root installs while keeping the single-container default.
+- **Automated Unit Tests**: Added Rust unit tests covering command parsing, track/thumbnail extraction, queue/loop completion, disconnect guards, startup failure recovery, and audio buffering/process reaping.
+
+### Technical Improvements
+- **Buffered Async Audio Pipeline**: Streamed 48 kHz stereo PCM from `ffmpeg` over a bounded Tokio channel into a nonblocking mixer reader (`src/audio.rs`) with silence-on-underrun, pause-aware 30s stall timeout, bounded stderr tail logging, and automatic child process reaping.
+- **Voice & Queue Reliability**: Added a serialized per-guild `.play` request worker, generation-tracked completion handling (`src/model.rs`) to ignore stale callbacks, queue progression on track startup failure, and cleanup on voice kicks, disconnects, and guild removals.
+- **Single-Source Versioning**: Derived runtime `VERSION` and `.version` output directly from `Cargo.toml` via `env!("CARGO_PKG_VERSION")`.
+
 ## [1.5.1] - 2025-12-20
 
 ### Changed

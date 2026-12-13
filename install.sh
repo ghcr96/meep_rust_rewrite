@@ -35,6 +35,9 @@ Options:
   --branch <name>       Git branch or tag to clone
   --token <token>       Discord bot token for .env
   --ffmpeg <path>       Custom ffmpeg executable path for .env
+  --dedicated-user      Create and run the service as a dedicated 'meep' system
+                        user (optional; defaults to running as the invoking user)
+  --service-user <name> Run the service as <name> (created if missing)
   --no-service          Skip systemd / OpenRC service installation
   --no-start            Install/enable service, but do not start it
   -y, --non-interactive Run without interactive prompts
@@ -42,7 +45,8 @@ Options:
   -h, --help            Show this help message and exit
 
 Environment variables:
-  MEEP_DIR, MEEP_GIT_REPO, MEEP_GIT_BRANCH, DISCORD_TOKEN, FFMPEG_EXECUTABLE
+  MEEP_DIR, MEEP_GIT_REPO, MEEP_GIT_BRANCH, DISCORD_TOKEN, FFMPEG_EXECUTABLE,
+  MEEP_SERVICE_USER
 EOF
 }
 
@@ -56,6 +60,11 @@ MEEP_GIT_REPO="${MEEP_GIT_REPO:-$DEFAULT_GIT_REPO}"
 MEEP_GIT_BRANCH="${MEEP_GIT_BRANCH:-}"
 DISCORD_TOKEN="${DISCORD_TOKEN:-}"
 FFMPEG_EXECUTABLE="${FFMPEG_EXECUTABLE:-}"
+SERVICE_USER="${MEEP_SERVICE_USER:-}"
+USE_DEDICATED_USER=0
+if [ -n "${SERVICE_USER}" ] && [ "${SERVICE_USER}" != "root" ]; then
+    USE_DEDICATED_USER=1
+fi
 NO_SERVICE=0
 NO_START=0
 NON_INTERACTIVE=0
@@ -117,6 +126,34 @@ while [ "$#" -gt 0 ]; do
             FFMPEG_EXECUTABLE="${1#*=}"
             shift
             ;;
+        --dedicated-user)
+            SERVICE_USER="meep"
+            USE_DEDICATED_USER=1
+            shift
+            ;;
+        --service-user)
+            require_arg "$@"
+            SERVICE_USER="$2"
+            if [ "${SERVICE_USER}" != "root" ]; then
+                USE_DEDICATED_USER=1
+            else
+                USE_DEDICATED_USER=0
+            fi
+            shift 2
+            ;;
+        --service-user=*)
+            SERVICE_USER="${1#*=}"
+            if [ -z "${SERVICE_USER}" ]; then
+                print_error "Option --service-user requires a non-empty value."
+                exit 1
+            fi
+            if [ "${SERVICE_USER}" != "root" ]; then
+                USE_DEDICATED_USER=1
+            else
+                USE_DEDICATED_USER=0
+            fi
+            shift
+            ;;
         --no-service)
             NO_SERVICE=1
             shift
@@ -151,6 +188,13 @@ fi
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
 CURRENT_EUID="${EUID:-$(id -u)}"
+CURRENT_USER="${USER:-$(id -un)}"
+if [ "${CURRENT_EUID}" -eq 0 ]; then
+    CURRENT_USER="root"
+fi
+if [ -z "${SERVICE_USER}" ]; then
+    SERVICE_USER="${CURRENT_USER}"
+fi
 
 run_root() {
     if [ "${CURRENT_EUID}" -eq 0 ]; then
@@ -305,7 +349,7 @@ resolve_install_dir() {
         fi
     fi
 
-    if [ "${CURRENT_EUID}" -eq 0 ]; then
+    if [ "${USE_DEDICATED_USER}" -eq 1 ] || [ "${CURRENT_EUID}" -eq 0 ]; then
         MEEP_DIR="/opt/meep-bot"
     else
         MEEP_DIR="${HOME}/meep-bot"
@@ -414,7 +458,12 @@ install_system_deps() {
 setup_repo() {
     print_status "Preparing Meep directory at ${MEEP_DIR}..."
     if [ ! -d "${MEEP_DIR}" ]; then
-        mkdir -p "${MEEP_DIR}"
+        if ! mkdir -p "${MEEP_DIR}" 2>/dev/null; then
+            run_root mkdir -p "${MEEP_DIR}"
+            run_root chown "${CURRENT_USER}:$(id -gn)" "${MEEP_DIR}"
+        fi
+    elif [ ! -w "${MEEP_DIR}" ] && [ "${USE_DEDICATED_USER}" -eq 1 ]; then
+        run_root chown -R "${CURRENT_USER}:$(id -gn)" "${MEEP_DIR}"
     fi
 
     if [ ! -d "${MEEP_DIR}/.git" ]; then
@@ -624,21 +673,64 @@ setup_env() {
     fi
 }
 
-# ─── Step 7: Service & Management Scripts ─────────────────────────────────────
+# ─── Step 7: Dedicated Service User, Service & Management Scripts ─────────────
+ensure_service_user() {
+    if [ "${USE_DEDICATED_USER}" -eq 0 ] || [ "${SERVICE_USER}" = "root" ]; then
+        return
+    fi
+
+    if id -u "${SERVICE_USER}" >/dev/null 2>&1; then
+        print_status "Using existing service user '${SERVICE_USER}'."
+        return
+    fi
+
+    local nologin_shell="/bin/false"
+    if [ -x /usr/sbin/nologin ]; then
+        nologin_shell="/usr/sbin/nologin"
+    elif [ -x /sbin/nologin ]; then
+        nologin_shell="/sbin/nologin"
+    fi
+
+    print_status "Creating dedicated system user '${SERVICE_USER}'..."
+    if command -v useradd >/dev/null 2>&1; then
+        run_root useradd --system --home-dir "${MEEP_DIR}" --no-create-home --shell "${nologin_shell}" "${SERVICE_USER}"
+    elif command -v adduser >/dev/null 2>&1; then
+        run_root adduser -S -D -H -h "${MEEP_DIR}" -s "${nologin_shell}" "${SERVICE_USER}"
+    else
+        print_error "Cannot create user '${SERVICE_USER}': neither useradd nor adduser is available."
+        exit 1
+    fi
+    print_success "Created system user '${SERVICE_USER}'"
+}
+
+apply_service_ownership() {
+    if [ "${USE_DEDICATED_USER}" -eq 1 ] && [ "${SERVICE_USER}" != "${CURRENT_USER}" ]; then
+        local service_group
+        service_group="$(id -gn "${SERVICE_USER}")"
+        print_status "Setting ownership of ${MEEP_DIR} to ${SERVICE_USER}:${service_group}..."
+        run_root chown -R "${SERVICE_USER}:${service_group}" "${MEEP_DIR}"
+        if [ -f "${MEEP_DIR}/.env" ]; then
+            run_root chmod 600 "${MEEP_DIR}/.env"
+        fi
+    fi
+}
+
 setup_service() {
     if [ "${NO_SERVICE}" -eq 1 ]; then
         print_status "Skipping service setup (--no-service)."
         return
     fi
 
-    local service_user="${USER:-$(id -un)}"
-    if [ "${CURRENT_EUID}" -eq 0 ]; then
-        service_user="root"
+    local service_user="${SERVICE_USER}"
+    local hardening=""
+    if [ "${service_user}" != "root" ]; then
+        hardening="NoNewPrivileges=true
+PrivateTmp=true"
     fi
 
     case "${INIT_SYS}" in
         systemd)
-            print_status "Creating systemd service meep-bot.service..."
+            print_status "Creating systemd service meep-bot.service (User=${service_user})..."
             run_root tee /etc/systemd/system/meep-bot.service >/dev/null <<EOF
 [Unit]
 Description=Meep Discord Music Bot
@@ -653,6 +745,7 @@ Environment="PATH=${MEEP_DIR}/bin:/usr/local/bin:/usr/bin:/bin"
 ExecStart=${MEEP_DIR}/bin/meep
 Restart=on-failure
 RestartSec=10
+${hardening}
 
 [Install]
 WantedBy=multi-user.target
@@ -820,19 +913,30 @@ if [ -f "${HOME}/.cargo/env" ]; then
 fi
 
 echo "Pulling latest changes..."
-git pull --ff-only
+git -c safe.directory="${MEEP_DIR}" pull --ff-only
 
 echo "Building new release binary before stopping service..."
 cargo build --release
 
+dir_owner=""
+if [ "${EUID:-$(id -u)}" -eq 0 ]; then
+    dir_owner="$(stat -c '%u:%g' "${MEEP_DIR}" 2>/dev/null || true)"
+fi
+
 if [ -w "${MEEP_DIR}/bin/yt-dlp" ] && [ ! -L "${MEEP_DIR}/bin/yt-dlp" ]; then
     "${MEEP_DIR}/bin/yt-dlp" -U >/dev/null 2>&1 || true
+    if [ -n "${dir_owner}" ]; then
+        chown "${dir_owner}" "${MEEP_DIR}/bin/yt-dlp" || true
+    fi
 fi
 
 "${MEEP_DIR}/stop.sh" || true
 
 cp "${MEEP_DIR}/target/release/meep" "${MEEP_DIR}/bin/meep.tmp"
 chmod 0755 "${MEEP_DIR}/bin/meep.tmp"
+if [ -n "${dir_owner}" ]; then
+    chown "${dir_owner}" "${MEEP_DIR}/bin/meep.tmp" || true
+fi
 mv -f "${MEEP_DIR}/bin/meep.tmp" "${MEEP_DIR}/bin/meep"
 
 "${MEEP_DIR}/start.sh"
@@ -854,21 +958,35 @@ print_status "  OS / Arch / Libc : ${OS_NAME} / ${ARCH_NAME} / ${LIBC_TYPE}"
 print_status "  Package Manager  : ${PKG_MGR}"
 print_status "  Init System      : ${INIT_SYS}"
 print_status "  Install Dir      : ${MEEP_DIR} (in-place=${IN_PLACE})"
+print_status "  Service User     : ${SERVICE_USER} (dedicated=${USE_DEDICATED_USER})"
+
+if [ "${USE_DEDICATED_USER}" -eq 1 ] && [ "${SERVICE_USER}" != "${CURRENT_USER}" ]; then
+    case "${MEEP_DIR}" in
+        "${HOME}"|"${HOME}/"*)
+            print_warning "${MEEP_DIR} is inside ${HOME}; ensure '${SERVICE_USER}' has traverse (+x) access to parent directories, or pass --dir /opt/meep-bot."
+            ;;
+    esac
+fi
 
 if [ "${DRY_RUN}" -eq 1 ]; then
     print_status "Dry-run mode enabled; planned steps:"
     echo "  1. Install build & runtime deps via ${PKG_MGR} (C compiler, pkg-config, cmake, libopus dev, git, curl, ffmpeg)"
-    echo "  2. Prepare source repository at ${MEEP_DIR} (repo=${MEEP_GIT_REPO})"
-    echo "  3. Install yt-dlp into ${MEEP_DIR}/bin/yt-dlp (${ARCH_NAME}/${LIBC_TYPE})"
-    echo "  4. Ensure Rust >= ${MIN_RUST_VERSION} via rustup"
-    echo "  5. Build target/release/meep and install to ${MEEP_DIR}/bin/meep"
-    echo "  6. Create/secure ${MEEP_DIR}/.env (chmod 600)"
-    if [ "${NO_SERVICE}" -eq 1 ]; then
-        echo "  7. Skip service setup (--no-service)"
+    if [ "${USE_DEDICATED_USER}" -eq 1 ] && [ "${SERVICE_USER}" != "root" ]; then
+        echo "  2. Ensure dedicated non-login system user '${SERVICE_USER}' exists"
     else
-        echo "  7. Configure service for init=${INIT_SYS} (start=$((1 - NO_START)))"
+        echo "  2. Use invoking user '${SERVICE_USER}' for service execution"
     fi
+    echo "  3. Prepare source repository at ${MEEP_DIR} (repo=${MEEP_GIT_REPO})"
+    echo "  4. Install yt-dlp into ${MEEP_DIR}/bin/yt-dlp (${ARCH_NAME}/${LIBC_TYPE})"
+    echo "  5. Ensure Rust >= ${MIN_RUST_VERSION} via rustup"
+    echo "  6. Build target/release/meep and install to ${MEEP_DIR}/bin/meep"
+    echo "  7. Create/secure ${MEEP_DIR}/.env (chmod 600)"
     echo "  8. Generate start.sh, stop.sh, status.sh, logs.sh, update.sh"
+    if [ "${NO_SERVICE}" -eq 1 ]; then
+        echo "  9. Skip service setup (--no-service)"
+    else
+        echo "  9. Configure service for init=${INIT_SYS} (User=${SERVICE_USER}, start=$((1 - NO_START)))"
+    fi
     exit 0
 fi
 
@@ -877,13 +995,15 @@ if [ "${OS_NAME}" != "Linux" ]; then
 fi
 
 install_system_deps
+ensure_service_user
 setup_repo
 install_ytdlp
 ensure_rust
 build_meep
 setup_env
-setup_service
 generate_scripts
+apply_service_ownership
+setup_service
 
 echo
 print_success "Installation complete!"

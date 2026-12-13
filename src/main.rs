@@ -1424,7 +1424,7 @@ impl EventHandler for Bot {
                 send(
                     &ctx,
                     channel,
-                    "**Meep Version**\n\n**Version 1.5.1 (Current)**",
+                    format!("**Meep Version**\n\n**Version {VERSION} (Current)**"),
                 )
                 .await;
                 return;

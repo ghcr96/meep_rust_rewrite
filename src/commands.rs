@@ -1,5 +1,5 @@
 pub const HELP: &str = "**Meep Commands**\n\n**Playback:**\n• `.play <query>` - Search YouTube and play the top result\n• `.skip` - Skip the current track\n• `.stop` - Stop and leave voice channel\n• `.pause` - Pause playback\n• `.resume` - Resume playback\n\n**Queue Management:**\n• `.queue` - Show current queue\n• `.clear` - Clear the queue\n• `.nowplaying` - Show current track\n\n**Settings:**\n• `.volume <0-100>` - Set volume\n• `.loop` - Enable loop (repeat current song)\n• `.unloop` - Disable loop\n\n**Utility:**\n• `.ping` - Check bot responsiveness\n• `.changelog` - Show bot version history\n• `.version` - Show bot's version";
-pub const VERSION: &str = "1.5.1";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const CHANGELOG_URL: &str =
     "https://raw.githubusercontent.com/ghcr96/musicbot/main/CHANGELOG.md";
 
@@ -215,7 +215,8 @@ mod tests {
             latest_version("# title\n\n## [1.10.0]"),
             Some("1.10.0".into())
         );
-        assert!(newer("1.10.0", VERSION));
+        assert!(newer("1.10.0", "1.5.1"));
+        assert!(newer("2.10.0", VERSION));
         assert_eq!(
             format_changelog("# title\n\n## [1.5.1]\n### Fixed\n- **Thing**"),
             "**Meep Changelog**\n\n**[1.5.1]**\n\n**Fixed**\n• **Thing**"

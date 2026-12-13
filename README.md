@@ -2,7 +2,7 @@
 
 A fast, Rust-powered Discord music bot with per-guild queues, buffered audio streaming, update checks, and a distro-agnostic one-shot Linux installer.
 
-**Current Version: 1.5.1**
+**Current Version: 2.0.0**
 
 ## Overview
 
@@ -94,6 +94,8 @@ bash ./install.sh
 - `--repo <url>` / `--branch <name>` (or `MEEP_GIT_REPO` / `MEEP_GIT_BRANCH`) — Custom Git remote or branch
 - `--token <token>` (or `DISCORD_TOKEN`) — Pre-populate `DISCORD_TOKEN` in `.env`
 - `--ffmpeg <path>` (or `FFMPEG_EXECUTABLE`) — Custom `ffmpeg` executable path in `.env`
+- `--dedicated-user` — Create and run the service under a dedicated non-login `meep` system user (optional; by default the service runs as the invoking user, suitable for a dedicated LXC/container)
+- `--service-user <name>` (or `MEEP_SERVICE_USER`) — Run the service under a specific system user (created if it does not exist)
 - `--no-service` — Skip `systemd` / `OpenRC` service registration
 - `--no-start` — Enable the service without starting it immediately
 - `-y`, `--non-interactive` — Run without prompts
