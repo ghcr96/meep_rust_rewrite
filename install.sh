@@ -8,19 +8,18 @@ set -euo pipefail
 # Meep Discord Music Bot — Distro-Agnostic Linux One-Shot Installer
 # Builds and configures the Rust `meep` binary and its runtime dependencies.
 
+APP_VERSION="2.0.0"
 DEFAULT_GIT_REPO="https://github.com/ghcr96/meep_rust_rewrite.git"
 MIN_RUST_VERSION="1.85.0"
 
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-NC='\033[0m'
+# Preserve original stdout on fd 3 for UI output while step commands log to file.
+exec 3>&1
 
-print_status()  { printf '%b[INFO]%b %s\n' "${BLUE}" "${NC}" "$1"; }
-print_success() { printf '%b[OK]%b %s\n' "${GREEN}" "${NC}" "$1"; }
-print_warning() { printf '%b[WARN]%b %s\n' "${YELLOW}" "${NC}" "$1"; }
-print_error()   { printf '%b[ERROR]%b %s\n' "${RED}" "${NC}" "$1" >&2; }
+# Fallback logging helpers used before init_ui / during verbose or error paths.
+print_status()  { printf '[INFO] %s\n' "$1"; }
+print_success() { printf '[OK] %s\n' "$1"; }
+print_warning() { printf '[WARN] %s\n' "$1"; }
+print_error()   { printf '[ERROR] %s\n' "$1" >&2; }
 
 usage() {
     cat <<EOF
@@ -41,6 +40,7 @@ Options:
   --no-service          Skip systemd / OpenRC service installation
   --no-start            Install/enable service, but do not start it
   -y, --non-interactive Run without interactive prompts
+  -v, --verbose         Stream full command output instead of the quiet spinner UI
   --dry-run             Detect environment and print planned actions only
   -h, --help            Show this help message and exit
 
@@ -68,6 +68,7 @@ fi
 NO_SERVICE=0
 NO_START=0
 NON_INTERACTIVE=0
+VERBOSE=0
 DRY_RUN=0
 
 require_arg() {
@@ -166,6 +167,10 @@ while [ "$#" -gt 0 ]; do
             NON_INTERACTIVE=1
             shift
             ;;
+        -v|--verbose)
+            VERBOSE=1
+            shift
+            ;;
         --dry-run)
             DRY_RUN=1
             shift
@@ -185,6 +190,275 @@ done
 if [ ! -r /dev/tty ] || [ ! -w /dev/tty ]; then
     NON_INTERACTIVE=1
 fi
+
+# ─── UI & Terminal Capabilities ───────────────────────────────────────────────
+UI_TTY=0
+UI_COLOR=0
+UI_UTF8=0
+CURSOR_HIDDEN=0
+SPINNER_PID=""
+SUDO_KEEPALIVE_PID=""
+INSTALL_LOG=""
+INSTALL_LOG_FINALIZED=0
+
+C_RESET=""
+C_BOLD=""
+C_DIM=""
+C_RED=""
+C_GREEN=""
+C_YELLOW=""
+C_CYAN=""
+C_GRAY=""
+
+BOX_TL="+"
+BOX_TR="+"
+BOX_BL="+"
+BOX_BR="+"
+BOX_H="-"
+BOX_V="|"
+GLYPH_OK="[OK]"
+GLYPH_FAIL="[FAIL]"
+GLYPH_DOT="."
+GLYPH_PROMPT=">"
+SPINNER_FRAMES=("|" "/" "-" "\\")
+
+init_ui() {
+    if [ -t 3 ] && [ "${TERM:-dumb}" != "dumb" ]; then
+        UI_TTY=1
+    fi
+    if [ "${UI_TTY}" -eq 1 ] && [ -z "${NO_COLOR:-}" ]; then
+        UI_COLOR=1
+    fi
+    case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+        *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*)
+            UI_UTF8=1
+            ;;
+    esac
+
+    if [ "${UI_COLOR}" -eq 1 ]; then
+        printf -v C_RESET '\033[0m'
+        printf -v C_BOLD '\033[1m'
+        printf -v C_DIM '\033[2m'
+        printf -v C_RED '\033[0;31m'
+        printf -v C_GREEN '\033[0;32m'
+        printf -v C_YELLOW '\033[0;33m'
+        printf -v C_CYAN '\033[0;36m'
+        printf -v C_GRAY '\033[0;90m'
+    fi
+
+    if [ "${UI_UTF8}" -eq 1 ]; then
+        BOX_TL="╭"
+        BOX_TR="╮"
+        BOX_BL="╰"
+        BOX_BR="╯"
+        BOX_H="─"
+        BOX_V="│"
+        GLYPH_OK="✔"
+        GLYPH_FAIL="✖"
+        GLYPH_DOT="·"
+        GLYPH_PROMPT="›"
+        SPINNER_FRAMES=("⠋" "⠙" "⠹" "⠸" "⠼" "⠴" "⠦" "⠧" "⠇" "⠏")
+    fi
+}
+
+cleanup_ui() {
+    if [ -n "${SPINNER_PID}" ]; then
+        kill "${SPINNER_PID}" 2>/dev/null || true
+        wait "${SPINNER_PID}" 2>/dev/null || true
+        SPINNER_PID=""
+    fi
+    if [ -n "${SUDO_KEEPALIVE_PID}" ]; then
+        kill "${SUDO_KEEPALIVE_PID}" 2>/dev/null || true
+        wait "${SUDO_KEEPALIVE_PID}" 2>/dev/null || true
+        SUDO_KEEPALIVE_PID=""
+    fi
+    if [ "${CURSOR_HIDDEN}" -eq 1 ]; then
+        printf '\033[?25h' >&3 2>/dev/null || true
+        CURSOR_HIDDEN=0
+    fi
+    if [ "${INSTALL_LOG_FINALIZED}" -eq 1 ] && [ -n "${INSTALL_LOG}" ] && [ -f "${INSTALL_LOG}" ]; then
+        rm -f "${INSTALL_LOG}" 2>/dev/null || true
+    fi
+}
+
+trap 'cleanup_ui' EXIT
+trap 'cleanup_ui; exit 130' INT
+trap 'cleanup_ui; exit 143' TERM
+
+ui_repeat_char() {
+    local ch="$1" count="$2"
+    local i out=""
+    for ((i = 0; i < count; i++)); do
+        out="${out}${ch}"
+    done
+    printf '%s' "${out}"
+}
+
+ui_box_top() {
+    local width="${1:-62}"
+    local title="${2:-}"
+    local color="${3:-$C_GRAY}"
+    if [ -n "${title}" ]; then
+        local prefix="${BOX_H} ${title} "
+        local rem=$((width - ${#prefix}))
+        if [ "${rem}" -lt 0 ]; then
+            rem=0
+        fi
+        printf '  %s%s%s%s%s%s\n' "${color}" "${BOX_TL}" "${prefix}" "$(ui_repeat_char "${BOX_H}" "${rem}")" "${BOX_TR}" "${C_RESET}" >&3
+    else
+        printf '  %s%s%s%s%s\n' "${color}" "${BOX_TL}" "$(ui_repeat_char "${BOX_H}" "${width}")" "${BOX_TR}" "${C_RESET}" >&3
+    fi
+}
+
+ui_box_bottom() {
+    local width="${1:-62}"
+    local color="${2:-$C_GRAY}"
+    printf '  %s%s%s%s%s\n' "${color}" "${BOX_BL}" "$(ui_repeat_char "${BOX_H}" "${width}")" "${BOX_BR}" "${C_RESET}" >&3
+}
+
+ui_box_row() {
+    local plain="$1"
+    local styled="${2:-$1}"
+    local width="${3:-62}"
+    local border_color="${4:-$C_GRAY}"
+    local inner=$((width - 2))
+    local len="${#plain}"
+    local pad=$((inner - len))
+    if [ "${pad}" -lt 0 ]; then
+        pad=0
+    fi
+    local spaces=""
+    if [ "${pad}" -gt 0 ]; then
+        spaces="$(printf '%*s' "${pad}" '')"
+    fi
+    printf '  %s%s%s  %s%s%s%s%s\n' \
+        "${border_color}" "${BOX_V}" "${C_RESET}" \
+        "${styled}" "${spaces}" \
+        "${border_color}" "${BOX_V}" "${C_RESET}" >&3
+}
+
+ui_format_duration() {
+    local secs="$1"
+    if [ "${secs}" -lt 60 ]; then
+        printf '%ds' "${secs}"
+    else
+        printf '%02d:%02d' "$((secs / 60))" "$((secs % 60))"
+    fi
+}
+
+ui_kv() {
+    local key="$1" val="$2"
+    printf '  %s%-13s%s %s\n' "${C_DIM}" "${key}" "${C_RESET}" "${val}" >&3
+}
+
+ui_banner() {
+    local subtitle="Rust Discord Music Bot"
+    if [ "${DRY_RUN}" -eq 1 ]; then
+        subtitle="Rust Discord Music Bot (Dry Run)"
+    fi
+    local title="Meep v${APP_VERSION} ${BOX_H} Linux Installer"
+    printf '\n' >&3
+    ui_box_top 62 "" "${C_GRAY}"
+    ui_box_row "${title}" "${C_BOLD}${C_CYAN}Meep v${APP_VERSION}${C_RESET} ${C_DIM}${BOX_H} Linux Installer${C_RESET}" 62 "${C_GRAY}"
+    ui_box_row "${subtitle}" "${C_DIM}${subtitle}${C_RESET}" 62 "${C_GRAY}"
+    ui_box_bottom 62 "${C_GRAY}"
+    printf '\n' >&3
+
+    ui_kv "System" "${OS_NAME} (${ARCH_NAME}, ${LIBC_TYPE})"
+    ui_kv "Packages" "${PKG_MGR}"
+    ui_kv "Init" "${INIT_SYS}"
+    if [ "${IN_PLACE}" -eq 1 ]; then
+        ui_kv "Install dir" "${MEEP_DIR} (in-place)"
+    else
+        ui_kv "Install dir" "${MEEP_DIR}"
+    fi
+    if [ "${USE_DEDICATED_USER}" -eq 1 ] && [ "${SERVICE_USER}" != "root" ]; then
+        ui_kv "Service user" "${SERVICE_USER} (dedicated)"
+    else
+        ui_kv "Service user" "${SERVICE_USER}"
+    fi
+    printf '\n' >&3
+}
+
+ui_error_box() {
+    local step_label="$1"
+    local log_file="$2"
+    local tail_line trimmed
+    printf '\n' >&3
+    ui_box_top 62 "Error log (last 20 lines)" "${C_RED}"
+    if [ -f "${log_file}" ] && [ -s "${log_file}" ]; then
+        while IFS= read -r tail_line || [ -n "${tail_line}" ]; do
+            trimmed="${tail_line}"
+            if [ "${#trimmed}" -gt 58 ]; then
+                trimmed="${trimmed:0:55}..."
+            fi
+            ui_box_row "${trimmed}" "${trimmed}" 62 "${C_RED}"
+        done < <(tail -n 20 "${log_file}")
+    else
+        ui_box_row "(no log output captured)" "${C_DIM}(no log output captured)${C_RESET}" 62 "${C_RED}"
+    fi
+    ui_box_bottom 62 "${C_RED}"
+    printf '\n' >&3
+    printf '  %sStep failed:%s %s\n' "${C_RED}" "${C_RESET}" "${step_label}" >&3
+    printf '  %sFull log:%s    %s\n' "${C_DIM}" "${C_RESET}" "${log_file}" >&3
+    printf '  %sTip:%s         Re-run with %s--verbose%s to stream full command output.\n\n' "${C_DIM}" "${C_RESET}" "${C_BOLD}" "${C_RESET}" >&3
+}
+
+ui_complete_box() {
+    local total_elapsed="$1"
+    local total_fmt
+    total_fmt="$(ui_format_duration "${total_elapsed}")"
+
+    local status_plain status_styled service_val="disabled (--no-service)"
+    if [ "${NO_SERVICE}" -eq 0 ]; then
+        case "${INIT_SYS}" in
+            systemd)
+                if systemctl is-active --quiet meep-bot.service 2>/dev/null; then
+                    service_val="meep-bot.service (active)"
+                else
+                    service_val="meep-bot.service (enabled)"
+                fi
+                ;;
+            openrc)
+                if rc-service meep-bot status >/dev/null 2>&1; then
+                    service_val="meep-bot (OpenRC, started)"
+                else
+                    service_val="meep-bot (OpenRC, enabled)"
+                fi
+                ;;
+            none)
+                service_val="manual (./start.sh)"
+                ;;
+        esac
+    fi
+
+    if [ "${TOKEN_CONFIGURED}" -eq 1 ]; then
+        status_plain="${GLYPH_OK}  Meep is ready! (${total_fmt})"
+        status_styled="${C_GREEN}${GLYPH_OK}${C_RESET}  ${C_BOLD}Meep is ready!${C_RESET} ${C_DIM}(${total_fmt})${C_RESET}"
+    else
+        status_plain="${GLYPH_OK}  Meep installed! (${total_fmt})"
+        status_styled="${C_GREEN}${GLYPH_OK}${C_RESET}  ${C_BOLD}Meep installed!${C_RESET} ${C_DIM}(${total_fmt})${C_RESET}"
+    fi
+
+    local final_log="${MEEP_DIR}/install.log"
+    printf '\n' >&3
+    ui_box_top 62 "" "${C_GREEN}"
+    ui_box_row "${status_plain}" "${status_styled}" 62 "${C_GREEN}"
+    ui_box_row "" "" 62 "${C_GREEN}"
+    ui_box_row "Directory   ${MEEP_DIR}" "${C_DIM}Directory  ${C_RESET} ${MEEP_DIR}" 62 "${C_GREEN}"
+    ui_box_row "Binary      ${MEEP_DIR}/bin/meep" "${C_DIM}Binary     ${C_RESET} ${MEEP_DIR}/bin/meep" 62 "${C_GREEN}"
+    ui_box_row "Service     ${service_val}" "${C_DIM}Service    ${C_RESET} ${service_val}" 62 "${C_GREEN}"
+    ui_box_row "Install log ${final_log}" "${C_DIM}Install log${C_RESET} ${final_log}" 62 "${C_GREEN}"
+    ui_box_row "" "" 62 "${C_GREEN}"
+    ui_box_row "Manage:  cd ${MEEP_DIR}" "${C_DIM}Manage:${C_RESET}  cd ${MEEP_DIR}" 62 "${C_GREEN}"
+    ui_box_row "         ./status.sh  ${GLYPH_DOT}  ./logs.sh  ${GLYPH_DOT}  ./update.sh" "         ./status.sh  ${C_DIM}${GLYPH_DOT}${C_RESET}  ./logs.sh  ${C_DIM}${GLYPH_DOT}${C_RESET}  ./update.sh" 62 "${C_GREEN}"
+    if [ "${TOKEN_CONFIGURED}" -eq 0 ]; then
+        ui_box_row "" "" 62 "${C_GREEN}"
+        ui_box_row "Next: add DISCORD_TOKEN to .env, then run ./start.sh" "${C_YELLOW}Next: add DISCORD_TOKEN to .env, then run ./start.sh${C_RESET}" 62 "${C_GREEN}"
+    fi
+    ui_box_bottom 62 "${C_GREEN}"
+    printf '\n' >&3
+}
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
 CURRENT_EUID="${EUID:-$(id -u)}"
@@ -360,6 +634,91 @@ PKG_MGR="$(detect_pkg_manager)"
 INIT_SYS="$(detect_init_system)"
 LIBC_TYPE="$(detect_libc)"
 resolve_install_dir
+init_ui
+
+# ─── Upfront Wizard & Sudo Pre-Authentication ─────────────────────────────────
+TOKEN_CONFIGURED=0
+DO_GIT_PULL=1
+
+collect_inputs() {
+    local env_file="${MEEP_DIR}/.env"
+    local has_prompts=0
+
+    if [ -f "${env_file}" ]; then
+        if grep -Eq '^DISCORD_TOKEN=.+' "${env_file}"; then
+            TOKEN_CONFIGURED=1
+        else
+            TOKEN_CONFIGURED=0
+        fi
+    elif [ -n "${DISCORD_TOKEN}" ]; then
+        TOKEN_CONFIGURED=1
+    fi
+
+    if [ "${NON_INTERACTIVE}" -eq 0 ]; then
+        if [ ! -f "${env_file}" ] && { [ -z "${DISCORD_TOKEN}" ] || [ -z "${FFMPEG_EXECUTABLE}" ]; }; then
+            has_prompts=1
+        elif [ -d "${MEEP_DIR}/.git" ] && { [ "${IN_PLACE}" -eq 0 ] || [ -z "$(git -C "${MEEP_DIR}" status --porcelain 2>/dev/null || true)" ]; }; then
+            has_prompts=1
+        fi
+    fi
+
+    if [ "${has_prompts}" -eq 1 ]; then
+        printf '  %sSetup%s\n' "${C_BOLD}" "${C_RESET}" >&3
+        if [ -d "${MEEP_DIR}/.git" ] && { [ "${IN_PLACE}" -eq 0 ] || [ -z "$(git -C "${MEEP_DIR}" status --porcelain 2>/dev/null || true)" ]; }; then
+            local reply=""
+            if prompt_tty "  ${C_CYAN}${GLYPH_PROMPT}${C_RESET} Existing repo found. Pull latest changes? [Y/n]: " reply; then
+                case "${reply}" in
+                    [Nn]*) DO_GIT_PULL=0 ;;
+                esac
+            fi
+        fi
+        if [ ! -f "${env_file}" ]; then
+            if [ -z "${DISCORD_TOKEN}" ]; then
+                prompt_tty "  ${C_CYAN}${GLYPH_PROMPT}${C_RESET} Discord bot token (hidden, Enter to skip): " DISCORD_TOKEN 1 || true
+                if [ -n "${DISCORD_TOKEN}" ]; then
+                    TOKEN_CONFIGURED=1
+                    printf '    %sToken captured (%d chars)%s\n' "${C_DIM}" "${#DISCORD_TOKEN}" "${C_RESET}" >&3
+                else
+                    TOKEN_CONFIGURED=0
+                    printf '    %sSkipped (add DISCORD_TOKEN to %s/.env later)%s\n' "${C_DIM}" "${MEEP_DIR}" "${C_RESET}" >&3
+                fi
+            fi
+            if [ -z "${FFMPEG_EXECUTABLE}" ]; then
+                prompt_tty "  ${C_CYAN}${GLYPH_PROMPT}${C_RESET} Custom ffmpeg path (Enter for PATH default): " FFMPEG_EXECUTABLE 0 || true
+            fi
+        else
+            printf '  %s%s%s Using existing %s\n' "${C_DIM}" "${GLYPH_DOT}" "${C_RESET}" "${env_file}" >&3
+        fi
+        printf '\n' >&3
+    fi
+}
+
+prime_sudo() {
+    if [ "${CURRENT_EUID}" -eq 0 ]; then
+        return
+    fi
+    if command -v sudo >/dev/null 2>&1; then
+        if ! sudo -n true 2>/dev/null; then
+            if [ "${NON_INTERACTIVE}" -eq 1 ]; then
+                print_error "Non-interactive install requires root or passwordless sudo."
+                exit 1
+            fi
+            printf '  %s%s%s Authorizing sudo for package and service installation...\n' "${C_CYAN}" "${GLYPH_PROMPT}" "${C_RESET}" >&3
+            sudo -v < /dev/tty
+            printf '\n' >&3
+        fi
+        (
+            while true; do
+                sleep 50
+                sudo -n true 2>/dev/null || exit 0
+            done
+        ) >/dev/null 2>&1 &
+        SUDO_KEEPALIVE_PID=$!
+    elif ! command -v doas >/dev/null 2>&1; then
+        print_error "Root privileges are required, and neither sudo nor doas is installed."
+        exit 1
+    fi
+}
 
 # ─── Step 1: System Dependencies ──────────────────────────────────────────────
 check_unknown_distro_tools() {
@@ -454,7 +813,37 @@ install_system_deps() {
     print_success "System dependencies ready"
 }
 
-# ─── Step 2: Repository Setup ─────────────────────────────────────────────────
+# ─── Step 2: Dedicated Service User ───────────────────────────────────────────
+ensure_service_user() {
+    if [ "${USE_DEDICATED_USER}" -eq 0 ] || [ "${SERVICE_USER}" = "root" ]; then
+        return
+    fi
+
+    if id -u "${SERVICE_USER}" >/dev/null 2>&1; then
+        print_status "Using existing service user '${SERVICE_USER}'."
+        return
+    fi
+
+    local nologin_shell="/bin/false"
+    if [ -x /usr/sbin/nologin ]; then
+        nologin_shell="/usr/sbin/nologin"
+    elif [ -x /sbin/nologin ]; then
+        nologin_shell="/sbin/nologin"
+    fi
+
+    print_status "Creating dedicated system user '${SERVICE_USER}'..."
+    if command -v useradd >/dev/null 2>&1; then
+        run_root useradd --system --home-dir "${MEEP_DIR}" --no-create-home --shell "${nologin_shell}" "${SERVICE_USER}"
+    elif command -v adduser >/dev/null 2>&1; then
+        run_root adduser -S -D -H -h "${MEEP_DIR}" -s "${nologin_shell}" "${SERVICE_USER}"
+    else
+        print_error "Cannot create user '${SERVICE_USER}': neither useradd nor adduser is available."
+        exit 1
+    fi
+    print_success "Created system user '${SERVICE_USER}'"
+}
+
+# ─── Step 3: Repository Setup ─────────────────────────────────────────────────
 setup_repo() {
     print_status "Preparing Meep directory at ${MEEP_DIR}..."
     if [ ! -d "${MEEP_DIR}" ]; then
@@ -490,17 +879,7 @@ setup_repo() {
         return
     fi
 
-    local do_pull=1
-    if [ "${NON_INTERACTIVE}" -eq 0 ]; then
-        local reply=""
-        if prompt_tty "Existing git repo detected at ${MEEP_DIR}. Pull latest changes? (Y/n): " reply; then
-            case "${reply}" in
-                [Nn]*) do_pull=0 ;;
-            esac
-        fi
-    fi
-
-    if [ "${do_pull}" -eq 1 ]; then
+    if [ "${DO_GIT_PULL}" -eq 1 ]; then
         if ! git -C "${MEEP_DIR}" pull --ff-only; then
             print_warning "git pull --ff-only did not fast-forward; continuing with existing checkout."
         fi
@@ -509,7 +888,7 @@ setup_repo() {
     fi
 }
 
-# ─── Step 3: yt-dlp Installation ──────────────────────────────────────────────
+# ─── Step 4: yt-dlp Installation ──────────────────────────────────────────────
 download_ytdlp_asset() {
     local asset="$1"
     local dest="$2"
@@ -567,7 +946,7 @@ install_ytdlp() {
     exit 1
 }
 
-# ─── Step 4: Rust Toolchain ───────────────────────────────────────────────────
+# ─── Step 5: Rust Toolchain ───────────────────────────────────────────────────
 ensure_rust() {
     if [ -f "${HOME}/.cargo/env" ]; then
         # shellcheck disable=SC1091
@@ -615,9 +994,13 @@ ensure_rust() {
     print_success "Rust toolchain ready: $(rustc --version), $(cargo --version)"
 }
 
-# ─── Step 5: Build Meep ───────────────────────────────────────────────────────
+# ─── Step 6: Build Meep ───────────────────────────────────────────────────────
 build_meep() {
-    print_status "Building meep in release mode (this may take a few minutes)..."
+    if [ -f "${HOME}/.cargo/env" ]; then
+        # shellcheck disable=SC1091
+        . "${HOME}/.cargo/env"
+    fi
+    print_status "Building meep in release mode..."
     (cd "${MEEP_DIR}" && cargo build --release)
     mkdir -p "${MEEP_DIR}/bin"
     cp "${MEEP_DIR}/target/release/meep" "${MEEP_DIR}/bin/meep.tmp"
@@ -626,176 +1009,24 @@ build_meep() {
     print_success "Built and installed ${MEEP_DIR}/bin/meep"
 }
 
-# ─── Step 6: .env Setup ───────────────────────────────────────────────────────
-TOKEN_CONFIGURED=0
+# ─── Step 7: Configuration & Management Scripts ───────────────────────────────
 setup_env() {
     local env_file="${MEEP_DIR}/.env"
     if [ -f "${env_file}" ]; then
         chmod 600 "${env_file}"
-        if grep -Eq '^DISCORD_TOKEN=.+' "${env_file}"; then
-            TOKEN_CONFIGURED=1
-            print_warning ".env already exists with DISCORD_TOKEN configured; leaving untouched."
-        else
-            TOKEN_CONFIGURED=0
-            print_warning ".env already exists, but DISCORD_TOKEN is empty."
-        fi
+        print_status "Preserved existing ${env_file} (mode 600)."
         return
-    fi
-
-    local token="${DISCORD_TOKEN}"
-    local ffmpeg_path="${FFMPEG_EXECUTABLE}"
-
-    if [ -z "${token}" ] && [ "${NON_INTERACTIVE}" -eq 0 ]; then
-        prompt_tty "Enter your Discord bot token (leave blank to configure later): " token 1 || true
-    fi
-    if [ -z "${ffmpeg_path}" ] && [ "${NON_INTERACTIVE}" -eq 0 ]; then
-        prompt_tty "Optional custom ffmpeg path (leave blank for PATH default): " ffmpeg_path 0 || true
-    fi
-
-    if [ -n "${token}" ]; then
-        TOKEN_CONFIGURED=1
-    else
-        TOKEN_CONFIGURED=0
     fi
 
     (
         umask 077
-        printf 'DISCORD_TOKEN=%s\n' "${token}" > "${env_file}"
-        if [ -n "${ffmpeg_path}" ]; then
-            printf 'FFMPEG_EXECUTABLE=%s\n' "${ffmpeg_path}" >> "${env_file}"
+        printf 'DISCORD_TOKEN=%s\n' "${DISCORD_TOKEN}" > "${env_file}"
+        if [ -n "${FFMPEG_EXECUTABLE}" ]; then
+            printf 'FFMPEG_EXECUTABLE=%s\n' "${FFMPEG_EXECUTABLE}" >> "${env_file}"
         fi
     )
     chmod 600 "${env_file}"
-    if [ "${TOKEN_CONFIGURED}" -eq 1 ]; then
-        print_success "Created ${env_file} (mode 600)"
-    else
-        print_warning "Created ${env_file} without DISCORD_TOKEN. Add your token before starting."
-    fi
-}
-
-# ─── Step 7: Dedicated Service User, Service & Management Scripts ─────────────
-ensure_service_user() {
-    if [ "${USE_DEDICATED_USER}" -eq 0 ] || [ "${SERVICE_USER}" = "root" ]; then
-        return
-    fi
-
-    if id -u "${SERVICE_USER}" >/dev/null 2>&1; then
-        print_status "Using existing service user '${SERVICE_USER}'."
-        return
-    fi
-
-    local nologin_shell="/bin/false"
-    if [ -x /usr/sbin/nologin ]; then
-        nologin_shell="/usr/sbin/nologin"
-    elif [ -x /sbin/nologin ]; then
-        nologin_shell="/sbin/nologin"
-    fi
-
-    print_status "Creating dedicated system user '${SERVICE_USER}'..."
-    if command -v useradd >/dev/null 2>&1; then
-        run_root useradd --system --home-dir "${MEEP_DIR}" --no-create-home --shell "${nologin_shell}" "${SERVICE_USER}"
-    elif command -v adduser >/dev/null 2>&1; then
-        run_root adduser -S -D -H -h "${MEEP_DIR}" -s "${nologin_shell}" "${SERVICE_USER}"
-    else
-        print_error "Cannot create user '${SERVICE_USER}': neither useradd nor adduser is available."
-        exit 1
-    fi
-    print_success "Created system user '${SERVICE_USER}'"
-}
-
-apply_service_ownership() {
-    if [ "${USE_DEDICATED_USER}" -eq 1 ] && [ "${SERVICE_USER}" != "${CURRENT_USER}" ]; then
-        local service_group
-        service_group="$(id -gn "${SERVICE_USER}")"
-        print_status "Setting ownership of ${MEEP_DIR} to ${SERVICE_USER}:${service_group}..."
-        run_root chown -R "${SERVICE_USER}:${service_group}" "${MEEP_DIR}"
-        if [ -f "${MEEP_DIR}/.env" ]; then
-            run_root chmod 600 "${MEEP_DIR}/.env"
-        fi
-    fi
-}
-
-setup_service() {
-    if [ "${NO_SERVICE}" -eq 1 ]; then
-        print_status "Skipping service setup (--no-service)."
-        return
-    fi
-
-    local service_user="${SERVICE_USER}"
-    local hardening=""
-    if [ "${service_user}" != "root" ]; then
-        hardening="NoNewPrivileges=true
-PrivateTmp=true"
-    fi
-
-    case "${INIT_SYS}" in
-        systemd)
-            print_status "Creating systemd service meep-bot.service (User=${service_user})..."
-            run_root tee /etc/systemd/system/meep-bot.service >/dev/null <<EOF
-[Unit]
-Description=Meep Discord Music Bot
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=${service_user}
-WorkingDirectory=${MEEP_DIR}
-Environment="PATH=${MEEP_DIR}/bin:/usr/local/bin:/usr/bin:/bin"
-ExecStart=${MEEP_DIR}/bin/meep
-Restart=on-failure
-RestartSec=10
-${hardening}
-
-[Install]
-WantedBy=multi-user.target
-EOF
-            run_root systemctl daemon-reload
-            run_root systemctl enable meep-bot.service
-            print_success "Enabled systemd service meep-bot.service"
-            if [ "${NO_START}" -eq 0 ] && [ "${TOKEN_CONFIGURED}" -eq 1 ]; then
-                run_root systemctl restart meep-bot.service
-                print_success "Started meep-bot.service"
-            elif [ "${TOKEN_CONFIGURED}" -eq 0 ]; then
-                print_warning "Not starting service yet because DISCORD_TOKEN is not set in ${MEEP_DIR}/.env"
-            fi
-            ;;
-        openrc)
-            print_status "Creating OpenRC service /etc/init.d/meep-bot..."
-            run_root tee /etc/init.d/meep-bot >/dev/null <<EOF
-#!/sbin/openrc-run
-
-name="meep-bot"
-description="Meep Discord Music Bot"
-command="${MEEP_DIR}/bin/meep"
-directory="${MEEP_DIR}"
-command_user="${service_user}"
-command_background=true
-pidfile="/run/meep-bot.pid"
-output_log="${MEEP_DIR}/musicbot.log"
-error_log="${MEEP_DIR}/musicbot.log"
-
-export PATH="${MEEP_DIR}/bin:/usr/local/bin:/usr/bin:/bin"
-
-depend() {
-    need net
-}
-EOF
-            run_root chmod 0755 /etc/init.d/meep-bot
-            run_root rc-update add meep-bot default
-            print_success "Added OpenRC service meep-bot to default runlevel"
-            if [ "${NO_START}" -eq 0 ] && [ "${TOKEN_CONFIGURED}" -eq 1 ]; then
-                run_root rc-service meep-bot restart || run_root rc-service meep-bot start
-                print_success "Started OpenRC service meep-bot"
-            elif [ "${TOKEN_CONFIGURED}" -eq 0 ]; then
-                print_warning "Not starting service yet because DISCORD_TOKEN is not set in ${MEEP_DIR}/.env"
-            fi
-            ;;
-        none)
-            print_warning "No active systemd or OpenRC init detected; skipping service registration."
-            print_status "Use ${MEEP_DIR}/start.sh or ${MEEP_DIR}/bin/meep directly."
-            ;;
-    esac
+    print_success "Created ${env_file} (mode 600)"
 }
 
 generate_scripts() {
@@ -952,65 +1183,303 @@ EOF
     print_success "Management scripts created"
 }
 
+apply_service_ownership() {
+    if [ "${USE_DEDICATED_USER}" -eq 1 ] && [ "${SERVICE_USER}" != "${CURRENT_USER}" ]; then
+        local service_group
+        service_group="$(id -gn "${SERVICE_USER}")"
+        print_status "Setting ownership of ${MEEP_DIR} to ${SERVICE_USER}:${service_group}..."
+        run_root chown -R "${SERVICE_USER}:${service_group}" "${MEEP_DIR}"
+        if [ -f "${MEEP_DIR}/.env" ]; then
+            run_root chmod 600 "${MEEP_DIR}/.env"
+        fi
+    fi
+}
+
+configure_files() {
+    setup_env
+    generate_scripts
+    apply_service_ownership
+}
+
+# ─── Step 8: Service Registration ─────────────────────────────────────────────
+setup_service() {
+    if [ "${NO_SERVICE}" -eq 1 ] || [ "${INIT_SYS}" = "none" ]; then
+        return
+    fi
+
+    local service_user="${SERVICE_USER}"
+    local hardening=""
+    if [ "${service_user}" != "root" ]; then
+        hardening="NoNewPrivileges=true
+PrivateTmp=true"
+    fi
+
+    case "${INIT_SYS}" in
+        systemd)
+            print_status "Creating systemd service meep-bot.service (User=${service_user})..."
+            run_root tee /etc/systemd/system/meep-bot.service >/dev/null <<EOF
+[Unit]
+Description=Meep Discord Music Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${service_user}
+WorkingDirectory=${MEEP_DIR}
+Environment="PATH=${MEEP_DIR}/bin:/usr/local/bin:/usr/bin:/bin"
+ExecStart=${MEEP_DIR}/bin/meep
+Restart=on-failure
+RestartSec=10
+${hardening}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+            run_root systemctl daemon-reload
+            run_root systemctl enable meep-bot.service
+            print_success "Enabled systemd service meep-bot.service"
+            if [ "${NO_START}" -eq 0 ] && [ "${TOKEN_CONFIGURED}" -eq 1 ]; then
+                run_root systemctl restart meep-bot.service
+                print_success "Started meep-bot.service"
+            elif [ "${TOKEN_CONFIGURED}" -eq 0 ]; then
+                print_warning "Not starting service yet because DISCORD_TOKEN is not set in ${MEEP_DIR}/.env"
+            fi
+            ;;
+        openrc)
+            print_status "Creating OpenRC service /etc/init.d/meep-bot..."
+            run_root tee /etc/init.d/meep-bot >/dev/null <<EOF
+#!/sbin/openrc-run
+
+name="meep-bot"
+description="Meep Discord Music Bot"
+command="${MEEP_DIR}/bin/meep"
+directory="${MEEP_DIR}"
+command_user="${service_user}"
+command_background=true
+pidfile="/run/meep-bot.pid"
+output_log="${MEEP_DIR}/musicbot.log"
+error_log="${MEEP_DIR}/musicbot.log"
+
+export PATH="${MEEP_DIR}/bin:/usr/local/bin:/usr/bin:/bin"
+
+depend() {
+    need net
+}
+EOF
+            run_root chmod 0755 /etc/init.d/meep-bot
+            run_root rc-update add meep-bot default
+            print_success "Added OpenRC service meep-bot to default runlevel"
+            if [ "${NO_START}" -eq 0 ] && [ "${TOKEN_CONFIGURED}" -eq 1 ]; then
+                run_root rc-service meep-bot restart || run_root rc-service meep-bot start
+                print_success "Started OpenRC service meep-bot"
+            elif [ "${TOKEN_CONFIGURED}" -eq 0 ]; then
+                print_warning "Not starting service yet because DISCORD_TOKEN is not set in ${MEEP_DIR}/.env"
+            fi
+            ;;
+    esac
+}
+
+# ─── Step Runner ──────────────────────────────────────────────────────────────
+STEP_INDEX=0
+TOTAL_STEPS=0
+
+compute_total_steps() {
+    TOTAL_STEPS=6
+    if [ "${USE_DEDICATED_USER}" -eq 1 ] && [ "${SERVICE_USER}" != "root" ]; then
+        TOTAL_STEPS=$((TOTAL_STEPS + 1))
+    fi
+    if [ "${NO_SERVICE}" -eq 0 ] && [ "${INIT_SYS}" != "none" ]; then
+        TOTAL_STEPS=$((TOTAL_STEPS + 1))
+    fi
+}
+
+run_step() {
+    local running_label="$1"
+    local done_label="$2"
+    local func="$3"
+    local mode="${4:-normal}"
+
+    STEP_INDEX=$((STEP_INDEX + 1))
+    local tag="[${STEP_INDEX}/${TOTAL_STEPS}]"
+    local start_ts now_ts elapsed fmt rc=0
+    start_ts="$(date +%s)"
+
+    printf '\n=== %s %s ===\n' "${tag}" "${running_label}" >> "${INSTALL_LOG}"
+
+    if [ "${VERBOSE}" -eq 1 ]; then
+        printf '  %s%s%s  %s%s%s %s\n' "${C_CYAN}" "${GLYPH_PROMPT}" "${C_RESET}" "${C_DIM}" "${tag}" "${C_RESET}" "${running_label}" >&3
+        set +e
+        "${func}" 2>&1 | tee -a "${INSTALL_LOG}" >&3
+        rc="${PIPESTATUS[0]}"
+        set -e
+        now_ts="$(date +%s)"
+        elapsed=$((now_ts - start_ts))
+        fmt="$(ui_format_duration "${elapsed}")"
+        if [ "${rc}" -eq 0 ]; then
+            printf '  %s%s%s  %s%s%s %-46s %s%s%s\n' "${C_GREEN}" "${GLYPH_OK}" "${C_RESET}" "${C_DIM}" "${tag}" "${C_RESET}" "${done_label}" "${C_DIM}" "${fmt}" "${C_RESET}" >&3
+            return 0
+        else
+            printf '  %s%s%s  %s%s%s %s failed (%s)\n' "${C_RED}" "${GLYPH_FAIL}" "${C_RESET}" "${C_DIM}" "${tag}" "${C_RESET}" "${running_label}" "${fmt}" >&3
+            ui_error_box "${running_label}" "${INSTALL_LOG}"
+            exit "${rc}"
+        fi
+    fi
+
+    "${func}" >> "${INSTALL_LOG}" 2>&1 &
+    local cmd_pid=$!
+
+    if [ "${UI_TTY}" -eq 1 ]; then
+        printf '\033[?25l' >&3
+        CURSOR_HIDDEN=1
+        (
+            local tick=0 frame detail="" display="${running_label}"
+            local nframes="${#SPINNER_FRAMES[@]}"
+            while kill -0 "${cmd_pid}" 2>/dev/null; do
+                frame="${SPINNER_FRAMES[tick % nframes]}"
+                now_ts="$(date +%s)"
+                elapsed=$((now_ts - start_ts))
+                fmt="$(ui_format_duration "${elapsed}")"
+                if [ "${mode}" = "cargo" ] && [ $((tick % 5)) -eq 0 ]; then
+                    detail="$(tail -n 30 "${INSTALL_LOG}" 2>/dev/null | grep -E '^[[:space:]]*Compiling ' | tail -n 1 || true)"
+                    detail="${detail#"${detail%%[![:space:]]*}"}"
+                    if [ -n "${detail}" ]; then
+                        display="${running_label} ${BOX_H} ${detail}"
+                        if [ "${#display}" -gt 48 ]; then
+                            display="${display:0:45}..."
+                        fi
+                    fi
+                fi
+                printf '\r\033[K  %s%s%s  %s%s%s %-48s %s%s%s' \
+                    "${C_CYAN}" "${frame}" "${C_RESET}" \
+                    "${C_DIM}" "${tag}" "${C_RESET}" \
+                    "${display}" \
+                    "${C_DIM}" "${fmt}" "${C_RESET}" >&3
+                tick=$((tick + 1))
+                sleep 0.12
+            done
+        ) 2>/dev/null &
+        SPINNER_PID=$!
+    else
+        printf '  ... %s %s\n' "${tag}" "${running_label}" >&3
+    fi
+
+    set +e
+    wait "${cmd_pid}"
+    rc=$?
+    set -e
+
+    if [ -n "${SPINNER_PID}" ]; then
+        kill "${SPINNER_PID}" 2>/dev/null || true
+        wait "${SPINNER_PID}" 2>/dev/null || true
+        SPINNER_PID=""
+    fi
+    if [ "${CURSOR_HIDDEN}" -eq 1 ]; then
+        printf '\r\033[K\033[?25h' >&3
+        CURSOR_HIDDEN=0
+    fi
+
+    now_ts="$(date +%s)"
+    elapsed=$((now_ts - start_ts))
+    fmt="$(ui_format_duration "${elapsed}")"
+
+    if [ "${rc}" -eq 0 ]; then
+        printf '  %s%s%s  %s%s%s %-48s %s%s%s\n' \
+            "${C_GREEN}" "${GLYPH_OK}" "${C_RESET}" \
+            "${C_DIM}" "${tag}" "${C_RESET}" \
+            "${done_label}" \
+            "${C_DIM}" "${fmt}" "${C_RESET}" >&3
+    else
+        printf '  %s%s%s  %s%s%s %-48s %s%s%s\n' \
+            "${C_RED}" "${GLYPH_FAIL}" "${C_RESET}" \
+            "${C_DIM}" "${tag}" "${C_RESET}" \
+            "${running_label} (failed)" \
+            "${C_DIM}" "${fmt}" "${C_RESET}" >&3
+        ui_error_box "${running_label}" "${INSTALL_LOG}"
+        exit "${rc}"
+    fi
+}
+
 # ─── Main / Dry-Run ───────────────────────────────────────────────────────────
-print_status "Meep Rust Installer"
-print_status "  OS / Arch / Libc : ${OS_NAME} / ${ARCH_NAME} / ${LIBC_TYPE}"
-print_status "  Package Manager  : ${PKG_MGR}"
-print_status "  Init System      : ${INIT_SYS}"
-print_status "  Install Dir      : ${MEEP_DIR} (in-place=${IN_PLACE})"
-print_status "  Service User     : ${SERVICE_USER} (dedicated=${USE_DEDICATED_USER})"
+ui_banner
 
 if [ "${USE_DEDICATED_USER}" -eq 1 ] && [ "${SERVICE_USER}" != "${CURRENT_USER}" ]; then
     case "${MEEP_DIR}" in
         "${HOME}"|"${HOME}/"*)
-            print_warning "${MEEP_DIR} is inside ${HOME}; ensure '${SERVICE_USER}' has traverse (+x) access to parent directories, or pass --dir /opt/meep-bot."
+            printf '  %s[WARN]%s %s is inside %s; ensure '\''%s'\'' has +x traverse access or pass --dir /opt/meep-bot.\n\n' \
+                "${C_YELLOW}" "${C_RESET}" "${MEEP_DIR}" "${HOME}" "${SERVICE_USER}" >&3
             ;;
     esac
 fi
 
+compute_total_steps
+
 if [ "${DRY_RUN}" -eq 1 ]; then
-    print_status "Dry-run mode enabled; planned steps:"
-    echo "  1. Install build & runtime deps via ${PKG_MGR} (C compiler, pkg-config, cmake, libopus dev, git, curl, ffmpeg)"
+    local_step=1
+    printf '  %sPlanned steps (%d):%s\n' "${C_BOLD}" "${TOTAL_STEPS}" "${C_RESET}" >&3
+    printf '  %s[%d/%d]%s Install build & runtime deps via %s (C compiler, pkg-config, cmake, libopus, git, curl, ffmpeg)\n' "${C_DIM}" "${local_step}" "${TOTAL_STEPS}" "${C_RESET}" "${PKG_MGR}" >&3
+    local_step=$((local_step + 1))
     if [ "${USE_DEDICATED_USER}" -eq 1 ] && [ "${SERVICE_USER}" != "root" ]; then
-        echo "  2. Ensure dedicated non-login system user '${SERVICE_USER}' exists"
-    else
-        echo "  2. Use invoking user '${SERVICE_USER}' for service execution"
+        printf '  %s[%d/%d]%s Ensure dedicated non-login system user '\''%s'\'' exists\n' "${C_DIM}" "${local_step}" "${TOTAL_STEPS}" "${C_RESET}" "${SERVICE_USER}" >&3
+        local_step=$((local_step + 1))
     fi
-    echo "  3. Prepare source repository at ${MEEP_DIR} (repo=${MEEP_GIT_REPO})"
-    echo "  4. Install yt-dlp into ${MEEP_DIR}/bin/yt-dlp (${ARCH_NAME}/${LIBC_TYPE})"
-    echo "  5. Ensure Rust >= ${MIN_RUST_VERSION} via rustup"
-    echo "  6. Build target/release/meep and install to ${MEEP_DIR}/bin/meep"
-    echo "  7. Create/secure ${MEEP_DIR}/.env (chmod 600)"
-    echo "  8. Generate start.sh, stop.sh, status.sh, logs.sh, update.sh"
-    if [ "${NO_SERVICE}" -eq 1 ]; then
-        echo "  9. Skip service setup (--no-service)"
-    else
-        echo "  9. Configure service for init=${INIT_SYS} (User=${SERVICE_USER}, start=$((1 - NO_START)))"
+    printf '  %s[%d/%d]%s Prepare source repository at %s (%s)\n' "${C_DIM}" "${local_step}" "${TOTAL_STEPS}" "${C_RESET}" "${MEEP_DIR}" "${MEEP_GIT_REPO}" >&3
+    local_step=$((local_step + 1))
+    printf '  %s[%d/%d]%s Install yt-dlp into %s/bin/yt-dlp (%s/%s)\n' "${C_DIM}" "${local_step}" "${TOTAL_STEPS}" "${C_RESET}" "${MEEP_DIR}" "${ARCH_NAME}" "${LIBC_TYPE}" >&3
+    local_step=$((local_step + 1))
+    printf '  %s[%d/%d]%s Ensure Rust >= %s via rustup\n' "${C_DIM}" "${local_step}" "${TOTAL_STEPS}" "${C_RESET}" "${MIN_RUST_VERSION}" >&3
+    local_step=$((local_step + 1))
+    printf '  %s[%d/%d]%s Build release binary and install to %s/bin/meep\n' "${C_DIM}" "${local_step}" "${TOTAL_STEPS}" "${C_RESET}" "${MEEP_DIR}" >&3
+    local_step=$((local_step + 1))
+    printf '  %s[%d/%d]%s Write .env (chmod 600), management scripts, and permissions\n' "${C_DIM}" "${local_step}" "${TOTAL_STEPS}" "${C_RESET}" >&3
+    if [ "${NO_SERVICE}" -eq 0 ] && [ "${INIT_SYS}" != "none" ]; then
+        local_step=$((local_step + 1))
+        printf '  %s[%d/%d]%s Configure %s service (User=%s, start=%d)\n' "${C_DIM}" "${local_step}" "${TOTAL_STEPS}" "${C_RESET}" "${INIT_SYS}" "${SERVICE_USER}" "$((1 - NO_START))" >&3
     fi
+    printf '\n' >&3
     exit 0
 fi
 
 if [ "${OS_NAME}" != "Linux" ]; then
-    print_warning "Detected ${OS_NAME}; this installer targets Linux distributions."
+    printf '  %s[WARN]%s Detected %s; this installer targets Linux distributions.\n\n' "${C_YELLOW}" "${C_RESET}" "${OS_NAME}" >&3
 fi
 
-install_system_deps
-ensure_service_user
-setup_repo
-install_ytdlp
-ensure_rust
-build_meep
-setup_env
-generate_scripts
-apply_service_ownership
-setup_service
+collect_inputs
+prime_sudo
 
-echo
-print_success "Installation complete!"
-print_status "Binary : ${MEEP_DIR}/bin/meep"
-print_status "yt-dlp : ${MEEP_DIR}/bin/yt-dlp"
-print_status "Env    : ${MEEP_DIR}/.env"
-print_status "Scripts: ./start.sh | ./stop.sh | ./status.sh | ./logs.sh | ./update.sh"
-if [ "${TOKEN_CONFIGURED}" -eq 0 ]; then
-    print_warning "Remember to set DISCORD_TOKEN in ${MEEP_DIR}/.env before starting the bot."
+INSTALL_LOG="$(mktemp /tmp/meep-install-XXXXXX.log)"
+chmod 600 "${INSTALL_LOG}"
+
+if [ "${VERBOSE}" -eq 0 ]; then
+    printf '  %sInstalling Meep...%s  %s(log: %s)%s\n\n' "${C_BOLD}" "${C_RESET}" "${C_DIM}" "${INSTALL_LOG}" "${C_RESET}" >&3
 fi
+
+OVERALL_START="$(date +%s)"
+
+run_step "Installing system dependencies (${PKG_MGR})" "System dependencies installed" install_system_deps
+if [ "${USE_DEDICATED_USER}" -eq 1 ] && [ "${SERVICE_USER}" != "root" ]; then
+    run_step "Creating system user '${SERVICE_USER}'" "Service user '${SERVICE_USER}' ready" ensure_service_user
+fi
+run_step "Preparing source repository" "Source repository ready" setup_repo
+run_step "Installing yt-dlp" "yt-dlp installed" install_ytdlp
+run_step "Ensuring Rust toolchain (>= ${MIN_RUST_VERSION})" "Rust toolchain ready" ensure_rust
+run_step "Building Meep" "Meep release binary built" build_meep cargo
+run_step "Writing .env and management scripts" "Configuration and scripts ready" configure_files
+if [ "${NO_SERVICE}" -eq 0 ] && [ "${INIT_SYS}" != "none" ]; then
+    run_step "Configuring ${INIT_SYS} service" "${INIT_SYS} service configured" setup_service
+fi
+
+OVERALL_ELAPSED=$(($(date +%s) - OVERALL_START))
+
+if cp "${INSTALL_LOG}" "${MEEP_DIR}/install.log" 2>/dev/null; then
+    chmod 600 "${MEEP_DIR}/install.log" 2>/dev/null || true
+    if [ "${USE_DEDICATED_USER}" -eq 1 ] && [ "${SERVICE_USER}" != "${CURRENT_USER}" ]; then
+        service_group="$(id -gn "${SERVICE_USER}" 2>/dev/null || true)"
+        if [ -n "${service_group}" ]; then
+            run_root chown "${SERVICE_USER}:${service_group}" "${MEEP_DIR}/install.log" 2>/dev/null || true
+        fi
+    fi
+    INSTALL_LOG_FINALIZED=1
+fi
+
+ui_complete_box "${OVERALL_ELAPSED}"

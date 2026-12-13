@@ -99,6 +99,7 @@ bash ./install.sh
 - `--no-service` — Skip `systemd` / `OpenRC` service registration
 - `--no-start` — Enable the service without starting it immediately
 - `-y`, `--non-interactive` — Run without prompts
+- `-v`, `--verbose` — Stream full command output instead of the quiet progress UI
 - `--dry-run` — Print detected environment and planned steps without modifying the system
 - `-h`, `--help` — Show installer help
 
@@ -218,6 +219,7 @@ When installed with `install.sh`, the target directory also contains:
 - `bin/yt-dlp` — Standalone (or linked) `yt-dlp` executable
 - `.env` — Runtime environment variables (`chmod 600`)
 - `start.sh`, `stop.sh`, `status.sh`, `logs.sh`, `update.sh` — Management scripts
+- `install.log` — Installer execution log created by `install.sh`
 - `musicbot.log` — Append-only runtime log created when the bot starts
 
 ---

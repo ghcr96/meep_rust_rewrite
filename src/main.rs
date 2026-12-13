@@ -1215,10 +1215,11 @@ async fn changelog(ctx: &Context, channel: ChannelId) {
 
 #[tokio::main]
 async fn main() {
-    use simplelog::{CombinedLogger, Config, LevelFilter, SharedLogger, WriteLogger};
+    use simplelog::{CombinedLogger, ConfigBuilder, LevelFilter, SharedLogger, WriteLogger};
+    let log_config = ConfigBuilder::new().add_filter_allow_str("meep").build();
     let mut loggers: Vec<Box<dyn SharedLogger>> = vec![WriteLogger::new(
         LevelFilter::Info,
-        Config::default(),
+        log_config.clone(),
         std::io::stderr(),
     )];
     if let Ok(file) = OpenOptions::new()
@@ -1226,7 +1227,7 @@ async fn main() {
         .append(true)
         .open("musicbot.log")
     {
-        loggers.push(WriteLogger::new(LevelFilter::Info, Config::default(), file));
+        loggers.push(WriteLogger::new(LevelFilter::Info, log_config, file));
     }
     let _ = CombinedLogger::init(loggers);
     let _ = dotenvy::dotenv();
