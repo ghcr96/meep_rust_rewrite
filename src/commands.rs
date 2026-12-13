@@ -1,7 +1,7 @@
 pub const HELP: &str = "**Meep Commands**\n\n**Playback:**\n• `.play <query>` - Search YouTube and play the top result\n• `.skip` - Skip the current track\n• `.stop` - Stop and leave voice channel\n• `.pause` - Pause playback\n• `.resume` - Resume playback\n\n**Queue Management:**\n• `.queue` - Show current queue\n• `.clear` - Clear the queue\n• `.nowplaying` - Show current track\n\n**Settings:**\n• `.volume <0-100>` - Set volume\n• `.loop` - Enable loop (repeat current song)\n• `.unloop` - Disable loop\n\n**Utility:**\n• `.ping` - Check bot responsiveness\n• `.changelog` - Show bot version history\n• `.version` - Show bot's version";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const CHANGELOG_URL: &str =
-    "https://raw.githubusercontent.com/ghcr96/musicbot/main/CHANGELOG.md";
+    "https://raw.githubusercontent.com/ghcr96/meep_rust_rewrite/main/CHANGELOG.md";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command<'a> {

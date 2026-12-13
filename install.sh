@@ -8,7 +8,7 @@ set -euo pipefail
 # Meep Discord Music Bot — Distro-Agnostic Linux One-Shot Installer
 # Builds and configures the Rust `meep` binary and its runtime dependencies.
 
-DEFAULT_GIT_REPO="https://github.com/ghcr96/musicbot.git"
+DEFAULT_GIT_REPO="https://github.com/ghcr96/meep_rust_rewrite.git"
 MIN_RUST_VERSION="1.85.0"
 
 RED='\033[0;31m'

@@ -73,18 +73,18 @@ Meep streams audio from YouTube via `yt-dlp` and `ffmpeg`, manages per-server pl
 
 **Remote one-shot install:**
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ghcr96/musicbot/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/ghcr96/meep_rust_rewrite/main/install.sh | bash
 ```
 
 **Unattended / non-interactive install:**
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ghcr96/musicbot/main/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/ghcr96/meep_rust_rewrite/main/install.sh -o install.sh
 DISCORD_TOKEN="your_discord_bot_token_here" bash install.sh -y
 ```
 
 **In-place install from a cloned repository:**
 ```bash
-git clone https://github.com/ghcr96/musicbot.git meep-bot
+git clone https://github.com/ghcr96/meep_rust_rewrite.git meep-bot
 cd meep-bot
 bash ./install.sh
 ```
@@ -125,7 +125,7 @@ bash ./install.sh
 **Steps:**
 1. Clone the repository:
    ```bash
-   git clone https://github.com/ghcr96/musicbot.git meep-bot
+   git clone https://github.com/ghcr96/meep_rust_rewrite.git meep-bot
    cd meep-bot
    ```
 2. Configure `.env`:

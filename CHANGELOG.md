@@ -129,7 +129,7 @@
 
 ### Changed
 - **Changelog Source**: Now fetched live from GitHub instead of hardcoded
-- **Repository Integration**: Fully integrated with https://github.com/ghcr96/musicbot.git
+- **Repository Integration**: Fully integrated with https://github.com/ghcr96/meep_rust_rewrite.git
 
 ### Technical Improvements
 - **Semantic Versioning**: Proper version comparison logic for updates
