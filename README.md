@@ -1,260 +1,253 @@
-# Meep 🎵
+# Meep
 
-A friendly, full-featured Discord music bot with auto-updates, solid logging, and a smooth deployment story.
+A fast, Rust-powered Discord music bot with per-guild queues, buffered audio streaming, update checks, and a distro-agnostic one-shot Linux installer.
 
 **Current Version: 1.5.1**
 
 ## Overview
 
-Meep is a Python Discord bot that streams audio from YouTube, manages queues per server, and keeps itself updated. It's built to be easy to run on Proxmox or any Debian/Ubuntu box with Git.
+Meep streams audio from YouTube via `yt-dlp` and `ffmpeg`, manages per-server playback queues and loops, and keeps you notified when new releases are published. Originally written in Python, Meep now runs as a compiled Rust binary built on `serenity` (0.12), `songbird` (0.6.1), `tokio`, and `symphonia` (PCM).
 
-## ✨ Features
+---
 
-### 🎵 Music Playback
-- Play audio from YouTube search queries
-- Advanced queue management per Discord server
-- Embedded YouTube thumbnail art on now playing/looping
-- Skip, pause, resume, and stop controls
-- Volume control (0-100%)
-- Loop functionality for individual tracks
-- Automatic disconnect when queue is empty
-- Now playing notifications with dynamic status updates
+## Features
 
-### 🔄 Auto-Update System
-- Automatic version checking from GitHub changelog
-- Periodic update notifications (only when out of date)
-- Manual update checking with `.checkupdate` command
-- Per-channel update notification preferences
-- Comprehensive update logging
+### Music Playback
+- YouTube search and playback via `yt-dlp` + an asynchronous, bounded `ffmpeg` PCM pipeline
+- Per-server queue management with automatic disconnect when the queue finishes
+- Embedded YouTube thumbnail art when a track starts or loops
+- `.skip` (when only the current track is playing, `.skip` stops and disconnects just like `.stop`), `.pause`, `.resume`, and `.stop` controls
+- Volume control (`0–100%`) and single-track `.loop` / `.unloop`
+- Dynamic Discord activity presence updates
 
-### 🛠 Management & Monitoring
-- Comprehensive logging system with file output
-- Real-time status updates in Discord
-- Error handling with graceful fallbacks
-- Git integration for version control
-- Systemd service support for production deployment
+### Update & Version Info
+- Automatic GitHub `CHANGELOG.md` check on startup and every 6 hours
+- Opt-in per-channel update notifications (`.updatenotify` / `.noupdatenotify`)
+- Manual `.checkupdate`, `.changelog`, and `.version` commands
 
-## 🎯 Commands
+### Operations
+- Distro-agnostic one-shot installer (`install.sh`) supporting major Linux package managers
+- Automatic service setup for live `systemd` or `OpenRC` (with a standalone PID-file fallback)
+- Build-before-stop `./update.sh` script for zero-downtime builds
+- Dual output logging to `stderr` (captured by `journalctl`/service logs) and `musicbot.log`
+
+---
+
+## Commands
 
 **Playback:**
-- `.play <query>` - Search YouTube and play the top result
-- `.skip` - Skip the current track
-- `.stop` - Stop and leave voice channel
-- `.pause` - Pause playback
-- `.resume` - Resume playback
+- `.play <query>` — Search YouTube and play (or queue) the top result
+- `.skip` — Skip the current track (stops and disconnects if nothing else is queued)
+- `.stop` — Stop playback, clear the queue, and leave the voice channel
+- `.pause` — Pause playback
+- `.resume` — Resume playback
 
 **Queue Management:**
-- `.queue` - Show current queue
-- `.clear` - Clear the queue
-- `.nowplaying` - Show current track
+- `.queue` — Show the current queue
+- `.clear` — Clear the queue
+- `.nowplaying` — Show the current track
 
 **Settings:**
-- `.volume <0-100>` - Set volume
-- `.loop` - Enable loop (repeat current song)
-- `.unloop` - Disable loop
+- `.volume <0-100>` — Set volume
+- `.loop` — Enable loop (repeat the current song)
+- `.unloop` — Disable loop
 
 **Updates & Info:**
-- `.checkupdate` - Manually check for updates
-- `.updatenotify` - Enable update notifications in channel
-- `.noupdatenotify` - Disable update notifications in channel
-- `.changelog` - Show bot changelog (from GitHub)
-- `.version` - Show current version
-- `.ping` - Check bot responsiveness
+- `.checkupdate` — Manually check GitHub for updates
+- `.updatenotify` — Enable update notifications in the current channel
+- `.noupdatenotify` — Disable update notifications in the current channel
+- `.changelog` — Show the bot changelog from GitHub
+- `.version` — Show the current bot version
+- `.ping` — Check bot Gateway latency
 
 **Utility:**
-- `.help` - Show all commands
+- `.help` — Show the command list
 
-## 🚀 Quick Installation (Proxmox/Debian/Ubuntu)
+---
 
-**Option 1: Automated Installation Script**
+## Quick Installation (Linux — Distro-Agnostic)
+
+### Option 1: One-Shot Installer (`install.sh`)
+
+`install.sh` detects your package manager via `PATH` (`apt-get` for Debian/Ubuntu/Proxmox, `dnf`/`yum` for Fedora/RHEL/Rocky/Alma, `pacman` for Arch/Manjaro, `zypper` for openSUSE, `apk` for Alpine, `xbps-install` for Void, or a `PATH` tool check on other distros) and installs everything needed to build and run Meep.
+
+**Remote one-shot install:**
 ```bash
-# Download and run the installation script
-wget https://raw.githubusercontent.com/ghcr96/musicbot/main/install.sh
-chmod +x install.sh
-./install.sh
+curl -fsSL https://raw.githubusercontent.com/ghcr96/musicbot/main/install.sh | bash
 ```
 
-The script will:
-- Install all system dependencies (Python, FFmpeg, Opus, Git)
-- Set up Python virtual environment
-- Configure Git repository
-- Create systemd service
-- Generate management scripts
-- Set up your Discord bot token
+**Unattended / non-interactive install:**
+```bash
+curl -fsSL https://raw.githubusercontent.com/ghcr96/musicbot/main/install.sh -o install.sh
+DISCORD_TOKEN="your_discord_bot_token_here" bash install.sh -y
+```
 
-**Option 2: Manual Installation**
+**In-place install from a cloned repository:**
+```bash
+git clone https://github.com/ghcr96/musicbot.git meep-bot
+cd meep-bot
+bash ./install.sh
+```
 
-1. **Install system dependencies:**
-   ```bash
-   sudo apt update
-   sudo apt install -y python3 python3-pip python3-venv git ffmpeg opus-tools libopus0 libopus-dev
-   ```
+**Useful `install.sh` flags:**
+- `--dir <path>` (or `MEEP_DIR`) — Custom install directory (defaults to in-place inside a `meep` repo, `/opt/meep-bot` as root, or `~/meep-bot` otherwise)
+- `--repo <url>` / `--branch <name>` (or `MEEP_GIT_REPO` / `MEEP_GIT_BRANCH`) — Custom Git remote or branch
+- `--token <token>` (or `DISCORD_TOKEN`) — Pre-populate `DISCORD_TOKEN` in `.env`
+- `--ffmpeg <path>` (or `FFMPEG_EXECUTABLE`) — Custom `ffmpeg` executable path in `.env`
+- `--no-service` — Skip `systemd` / `OpenRC` service registration
+- `--no-start` — Enable the service without starting it immediately
+- `-y`, `--non-interactive` — Run without prompts
+- `--dry-run` — Print detected environment and planned steps without modifying the system
+- `-h`, `--help` — Show installer help
 
-2. **Clone repository:**
+**What `install.sh` does:**
+1. Installs native build and runtime dependencies (C compiler, `pkg-config`, `cmake`, `libopus` dev headers, `git`, `curl`, and `ffmpeg`)
+2. Clones (or updates) the repository into the target directory (skipping `git pull` on dirty in-place checkouts)
+3. Installs or links a working `yt-dlp` binary into `bin/yt-dlp`
+4. Installs or updates Rust (`>= 1.85.0`) via `rustup`
+5. Compiles `cargo build --release` and installs the binary to `bin/meep`
+6. Creates and secures `.env` (`chmod 600`) without overwriting an existing `.env`
+7. Registers and enables `meep-bot` on live `systemd` or `OpenRC` (when active)
+8. Generates `./start.sh`, `./stop.sh`, `./status.sh`, `./logs.sh`, and `./update.sh`
+
+### Option 2: Manual Build & Run
+
+**Prerequisites:**
+- **Rust 1.85.0+** (`rustup`)
+- **C toolchain, `cmake`, `pkg-config`, and `libopus` dev headers** (for building `libopus_sys` / `songbird`)
+- **`ffmpeg`**
+- **`yt-dlp`** on `PATH`
+- **`git`**
+- **Discord Bot Token** (from the Discord Developer Portal)
+
+**Steps:**
+1. Clone the repository:
    ```bash
    git clone https://github.com/ghcr96/musicbot.git meep-bot
    cd meep-bot
    ```
-
-3. **Set up Python environment:**
+2. Configure `.env`:
    ```bash
-   python3 -m venv musicbot-venv
-   source musicbot-venv/bin/activate
-   pip install -r requirements.txt
+   cat > .env << 'EOF'
+   DISCORD_TOKEN=your_discord_bot_token_here
+   # Optional: override ffmpeg path if not on PATH
+   # FFMPEG_EXECUTABLE=/custom/path/to/ffmpeg
+   EOF
+   chmod 600 .env
+   ```
+3. Build and run:
+   ```bash
+   cargo build --release
+   ./target/release/meep
    ```
 
-4. **Configure bot token:**
-   ```bash
-   cp .env.example .env
-   nano .env  # Add your DISCORD_TOKEN=your_token_here
-   ```
+---
 
-5. **Run the bot:**
-   ```bash
-   python musicbot.py
-   ```
+## Configuration
 
-## 🔧 Management
+### Environment Variables (`.env`)
+- `DISCORD_TOKEN` *(required)* — Bot token from the Discord Developer Portal.
+- `FFMPEG_EXECUTABLE` *(optional)* — Path to `ffmpeg` binary (defaults to `ffmpeg` resolved via `PATH`).
+- Ensure `yt-dlp` is available on `PATH` (handled automatically by `install.sh` via `<dir>/bin`, which is prepended to `PATH` in the generated services and scripts).
 
-After installation, use these commands to manage Meep:
+### Discord Developer Portal Setup
+1. Enable **Message Content Intent** under **Bot → Privileged Gateway Intents** so `.` commands are received.
+2. Invite the bot with permissions to **Connect**, **Speak**, **Send Messages**, and **Embed Links**.
+
+### Forking / Custom Changelog URL
+If you fork this repository and want `.checkupdate` / `.changelog` / auto-update notifications to track your fork, update `CHANGELOG_URL` in [src/commands.rs](src/commands.rs).
+
+---
+
+## Management & Services
+
+The installer generates wrapper scripts in your install directory that work across `systemd`, `OpenRC`, and standalone PID-file (`meep.pid`) setups:
 
 ```bash
 ./start.sh     # Start the bot
 ./stop.sh      # Stop the bot
 ./status.sh    # Check bot status
-./logs.sh      # View real-time logs
-./update.sh    # Update from Git and restart
+./logs.sh      # Tail live logs
+./update.sh    # Pull updates, build release binary first, update yt-dlp, and restart
 ```
 
-Or use systemd directly:
+> `./update.sh` runs `cargo build --release` **before** stopping the running service, so a failed build won't take the live bot offline.
+
+### Direct Service Commands
+
+**systemd:**
 ```bash
 sudo systemctl start meep-bot
 sudo systemctl stop meep-bot
+sudo systemctl restart meep-bot
 sudo systemctl status meep-bot
-sudo journalctl -u meep-bot -f  # View logs
+sudo journalctl -u meep-bot -f
 ```
 
-## 📋 Prerequisites
-
-- **Python 3.8+**
-- **FFmpeg** (for audio processing)
-- **Opus libraries** (for Discord voice)
-- **Git** (for version control)
-- **Discord Bot Token** (from Discord Developer Portal)
-- **Linux environment** (Proxmox container, VPS, etc.)
-
-## ⚙️ Configuration
-
-### Environment Variables
-Create a `.env` file with:
+**OpenRC (Alpine / Gentoo / Artix):**
 ```bash
-DISCORD_TOKEN=your_discord_bot_token_here
-# Optional: override ffmpeg path if not on PATH or installed elsewhere
-# FFMPEG_EXECUTABLE=/custom/path/to/ffmpeg
+sudo rc-service meep-bot start
+sudo rc-service meep-bot stop
+sudo rc-service meep-bot restart
+sudo rc-service meep-bot status
 ```
 
-### GitHub Integration
-Update the GitHub URL in `musicbot.py`:
-```python
-GITHUB_CHANGELOG_URL = "https://raw.githubusercontent.com/ghcr96/musicbot/main/CHANGELOG.md"
+---
+
+## Project Structure
+
+```text
+meep/
+├── Cargo.toml            # Rust package manifest and dependencies
+├── Cargo.lock            # Locked dependency versions
+├── src/
+│   ├── main.rs           # Discord client, event handlers, guild player & commands
+│   ├── audio.rs          # Bounded async FFmpeg PCM reader for Songbird
+│   ├── commands.rs       # Command parser, version comparison, changelog formatter
+│   └── model.rs          # Track, GuildState, completion state machine, yt-dlp parser
+├── install.sh            # Distro-agnostic Linux one-shot installer
+├── CHANGELOG.md          # Release history
+├── README.md             # This file
+├── LICENSE               # GNU GPL v3.0 license
+├── musicbot.py           # Legacy Python implementation (reference)
+└── requirements.txt      # Legacy Python dependencies (reference)
 ```
 
-## 📁 Project Structure
+When installed with `install.sh`, the target directory also contains:
+- `bin/meep` — Compiled release binary
+- `bin/yt-dlp` — Standalone (or linked) `yt-dlp` executable
+- `.env` — Runtime environment variables (`chmod 600`)
+- `start.sh`, `stop.sh`, `status.sh`, `logs.sh`, `update.sh` — Management scripts
+- `musicbot.log` — Append-only runtime log created when the bot starts
 
-```
-meep-bot/
-├── musicbot.py           # Main bot code
-├── requirements.txt      # Python dependencies
-├── install.sh           # Automated installation script
-├── .env                 # Environment variables (create this)
-├── .gitignore          # Git ignore patterns
-├── CHANGELOG.md        # Version history
-├── README.md           # This file
-├── start.sh            # Start bot script
-├── stop.sh             # Stop bot script
-├── status.sh           # Status check script
-├── logs.sh             # View logs script
-├── update.sh           # Update script
-└── musicbot-venv/      # Python virtual environment
-```
+---
 
-## 🔄 Auto-Update System
+## Development & Testing
 
-Meep includes a smart auto-update system:
-
-1. **Automatic Checks**: Every 6 hours, checks GitHub for new versions
-2. **Smart Notifications**: Only notifies when actually out of date
-3. **Per-Channel Control**: Enable/disable notifications per channel
-4. **Manual Updates**: Use `.checkupdate` for immediate version checking
-5. **Comprehensive Logging**: All update checks are logged
-
-### Setting Up Auto-Updates
-
-1. Enable notifications in your Discord channel:
-   ```
-   .updatenotify
-   ```
-
-2. The bot will automatically check for updates every 6 hours
-
-3. When a new version is available, you'll receive a notification
-
-4. Update manually with the provided update script:
-   ```bash
-   ./update.sh
-   ```
-
-## 🐛 Troubleshooting
-
-**Bot not connecting:**
-- Check your Discord token in `.env`
-- Verify the bot has the proper permissions in your Discord server
-
-**Audio not working:**
-- Ensure FFmpeg is installed: `ffmpeg -version`
-- Check Opus libraries: `python -c "import discord; print(discord.opus.is_loaded())"`
-
-**Update notifications not working:**
-- Update GitHub URLs in the code
-- Check network connectivity to GitHub
-- Review logs: `./logs.sh`
-
-**Service not starting:**
-- Check systemd service: `sudo systemctl status meep-bot`
-- Review service logs: `sudo journalctl -u meep-bot`
-
-## 📊 Logging
-
-Meep provides comprehensive logging:
-- **Console output**: Real-time status updates
-- **File logging**: Persistent logs in `musicbot.log`
-- **Systemd integration**: Service logs via journalctl
-- **Update tracking**: All GitHub API calls logged
-
-View logs:
 ```bash
-./logs.sh                           # Real-time service logs
-tail -f musicbot.log                # File logs
-sudo journalctl -u meep-bot -f      # Systemd logs
+cargo test
+cargo clippy --all-targets
 ```
 
-## 🤝 Contributing
+---
 
-Contributions are welcome! Please:
+## Logging & Troubleshooting
 
-1. Fork the repository
-2. Create a feature branch
-3. Make your changes
-4. Add tests if applicable
-5. Update documentation
-6. Submit a pull request
+Meep logs to both `stderr` and `musicbot.log` in the working directory:
+```bash
+./logs.sh                           # Auto-selects journalctl or musicbot.log
+tail -f musicbot.log                # Follow log file directly
+sudo journalctl -u meep-bot -f      # Follow systemd journal
+```
 
-## 📝 License
+- **Bot connects but ignores `.play` / `.help`:** Verify **Message Content Intent** is enabled in the Discord Developer Portal and `DISCORD_TOKEN` in `.env` is valid.
+- **`ffmpeg` not found during install or playback:** On RHEL/Fedora/openSUSE, third-party repos (RPM Fusion or Packman) may be required for `ffmpeg`. Install `ffmpeg` or set `FFMPEG_EXECUTABLE=/path/to/ffmpeg` in `.env`.
+- **`yt-dlp` errors or outdated YouTube extractors:** Ensure `bin/yt-dlp` (or `yt-dlp` on `PATH`) is up to date (`./bin/yt-dlp -U`, or update via your system package manager if symlinked).
+- **Build fails during `cargo build --release`:** Confirm `rustc --version` is `1.85.0` or newer and that `cmake`, `pkg-config`/`pkgconf`, a C/C++ compiler, and `libopus` development headers are installed.
+- **Service won't start after install:** Make sure `DISCORD_TOKEN` is populated in `.env`, then run `./start.sh` and check `./logs.sh`.
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+---
 
-## 📞 Support
+## License
 
-- **Issues**: Report bugs via GitHub Issues
-- **Documentation**: Check this README and inline code comments
-- **Logs**: Use logging features for troubleshooting
+This project is licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see the [LICENSE](LICENSE) file for details.
